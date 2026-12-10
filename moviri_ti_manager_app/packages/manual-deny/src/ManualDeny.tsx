@@ -19,7 +19,7 @@ import Heading from '@splunk/react-ui/Heading';
 import WaitSpinner from '@splunk/react-ui/WaitSpinner';
 import Modal from '@splunk/react-ui/Modal';
 
-import { defaultFetchInit } from '@splunk/splunk-utils/fetch';
+import { getDefaultFetchInit } from '@splunk/splunk-utils/fetch';
 import { StyledContainer, StyledGreeting } from './ManualDenyStyles';
 import {
     calculateExpiryDate,
@@ -27,11 +27,13 @@ import {
     DurationUnit,
     formatTimestamp,
     IpListRow,
-    ipToNumber,
+    groupUploadedLists,
+    ipSortKey,
     isValidCIDR,
     normalizeKey,
     parseAndNormalizeIps,
     parseBulkUploadLines,
+    runWithConcurrency,
 } from './ipListUtils';
 
 const APP_NAME = 'moviri_ti_manager_app';
@@ -44,21 +46,15 @@ type DenyTarget = 'Both (F5+PaloAlto)' | 'F5';
 
 type IPRow = IpListRow;
 
-interface FileListGroup {
-    source: string;
-    count: number;
-    user: string;
-    timestamp: string;
-    keys: string[];
-}
-
-// fetch() with Splunk's default init merged in (X-Splunk-Form-Key CSRF header, credentials: 'include')
+// fetch() with Splunk's default init merged in (X-Splunk-Form-Key CSRF header, credentials: 'include').
+// getDefaultFetchInit() reads the CSRF token at call time, so a refreshed token is always used.
 const splunkFetch = (url: string, options: RequestInit = {}) => {
+    const defaults = getDefaultFetchInit();
     return fetch(url, {
-        ...(defaultFetchInit as RequestInit),
+        ...defaults,
         ...options,
         headers: {
-            ...(defaultFetchInit as RequestInit).headers,
+            ...defaults.headers,
             ...options.headers,
         },
     });
@@ -199,28 +195,8 @@ const ManualDeny: React.FC = () => {
     // --- Derived data (memoized on the raw rows) ---
     const kpis = useMemo(() => computeKpis(ips, Date.now()), [ips]);
 
-    // Rows created by Bulk Upload, grouped by file name for "Remove Entire List"
-    const fileLists = useMemo(() => {
-        const groups: Record<string, FileListGroup> = {};
-        ips.forEach((row) => {
-            if (row.source) {
-                if (!groups[row.source]) {
-                    groups[row.source] = {
-                        source: row.source,
-                        count: 0,
-                        user: row.user,
-                        timestamp: row.timestamp,
-                        keys: [],
-                    };
-                }
-                groups[row.source].count += 1;
-                groups[row.source].keys.push(row._key);
-            }
-        });
-        return Object.values(groups).sort(
-            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
-        );
-    }, [ips]);
+    // Rows created by Bulk Upload, one group per upload (file name + upload time)
+    const fileLists = useMemo(() => groupUploadedLists(ips), [ips]);
 
     const filteredIps = useMemo(() => {
         const query = debouncedSearchQuery.toLowerCase();
@@ -235,16 +211,17 @@ const ManualDeny: React.FC = () => {
         );
     }, [ips, debouncedSearchQuery]);
 
-    // IPs sort numerically, expiry dates chronologically ("Never" last), other columns as text
+    // IPs sort numerically (IPv4 before IPv6), expiry dates chronologically ("Never" last), other columns as text
     const sortedIps = useMemo(() => {
         const { key, dir } = sortState;
         if (dir === 'none' || key === 'none') return filteredIps;
 
         return [...filteredIps].sort((a, b) => {
             if (key === 'ip') {
-                const numA = ipToNumber(a.ip);
-                const numB = ipToNumber(b.ip);
-                return dir === 'asc' ? numA - numB : numB - numA;
+                const keyA = ipSortKey(a.ip);
+                const keyB = ipSortKey(b.ip);
+                if (keyA === keyB) return 0;
+                return keyA < keyB === (dir === 'asc') ? -1 : 1;
             }
 
             if (key === 'expirydate') {
@@ -367,17 +344,19 @@ const ManualDeny: React.FC = () => {
         }
     };
 
-    // Deletes by `_key` in chunks of 100 ($in query); returns true if any chunk failed
+    // Deletes by `_key` in chunks of 100 ($in query), at most 4 requests in flight so large
+    // selections do not flood splunkd; returns true if any chunk failed
     const performBatchDelete = async (keysToRemove: string[]) => {
         let hasErrors = false;
         const CHUNK_SIZE = 100;
+        const MAX_PARALLEL_DELETES = 4;
 
-        const chunks = [];
+        const chunks: string[][] = [];
         for (let i = 0; i < keysToRemove.length; i += CHUNK_SIZE) {
             chunks.push(keysToRemove.slice(i, i + CHUNK_SIZE));
         }
 
-        const deletePromises = chunks.map(async (keysChunk) => {
+        await runWithConcurrency(chunks, MAX_PARALLEL_DELETES, async (keysChunk) => {
             const queryJson = JSON.stringify({ _key: { $in: keysChunk } });
             try {
                 const response = await splunkFetch(
@@ -394,7 +373,6 @@ const ManualDeny: React.FC = () => {
             }
         });
 
-        await Promise.all(deletePromises);
         return hasErrors;
     };
 
@@ -876,7 +854,7 @@ const ManualDeny: React.FC = () => {
 
                         {!isFormatValid && !isTooMany && (
                             <div style={{ color: '#ff4c4c', fontSize: '12px', marginTop: '8px' }}>
-                                Invalid format. Ensure IPs are valid CIDR.
+                                Invalid format. Ensure IPs are valid IPv4 or IPv6 addresses / CIDR.
                             </div>
                         )}
                         {!isDurationValid && (
@@ -934,7 +912,7 @@ const ManualDeny: React.FC = () => {
                                     </Table.Head>
                                     <Table.Body>
                                         {fileLists.map((list) => (
-                                            <Table.Row key={list.source}>
+                                            <Table.Row key={list.id}>
                                                 <Table.Cell style={{ fontWeight: 'bold' }}>
                                                     {list.source}
                                                 </Table.Cell>

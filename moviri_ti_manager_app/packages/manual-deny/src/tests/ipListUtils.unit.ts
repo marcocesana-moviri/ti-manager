@@ -2,12 +2,15 @@ import {
     calculateExpiryDate,
     computeKpis,
     formatAverageDuration,
+    groupUploadedLists,
     IpListRow,
-    ipToNumber,
+    ipSortKey,
     isValidCIDR,
     normalizeKey,
     parseAndNormalizeIps,
+    normalizeCidr,
     parseBulkUploadLines,
+    runWithConcurrency,
 } from '../ipListUtils';
 
 const row = (overrides: Partial<IpListRow>): IpListRow => ({
@@ -67,9 +70,88 @@ test('calculateExpiryDate', () => {
     expect(calculateExpiryDate('0', 'h', now)).toBe('');
 });
 
-test('ipToNumber orders addresses numerically', () => {
-    expect(ipToNumber('10.0.0.2/32')).toBeLessThan(ipToNumber('10.0.0.10/32'));
-    expect(ipToNumber('255.255.255.255/32')).toBe(4294967295);
+describe('IPv6 support', () => {
+    // Expected values produced by Python's ipaddress, as used by the add-on
+    test.each([
+        ['2001:DB8:0:0:0:0:0:1', '2001:db8::1/128'],
+        ['2001:db8::/32', '2001:db8::/32'],
+        ['2001:0db8:0000:0000:0001:0000:0000:0001', '2001:db8::1:0:0:1/128'],
+        ['::', '::/128'],
+        ['1::', '1::/128'],
+        ['::ffff:192.0.2.1', '::ffff:c000:201/128'],
+        ['2001:db8:0:1:1:1:1:1', '2001:db8:0:1:1:1:1:1/128'],
+        ['fe80:0:0:1:0:0:0:1', 'fe80:0:0:1::1/128'],
+    ])('normalizes %s to %s', (input, expected) => {
+        expect(normalizeCidr(input)).toBe(expected);
+        expect(isValidCIDR(expected)).toBe(true);
+    });
+
+    test.each([
+        '2001:db8::1::1',
+        '2001:db8::/129',
+        '12345::1',
+        'gggg::1',
+        '1:2:3:4:5:6:7:8:9',
+        '::/',
+    ])('rejects %s', (input) => expect(normalizeCidr(input)).toBeNull());
+
+    test('parsing produces canonical IPv6 so duplicates match the backend form', () => {
+        expect(parseAndNormalizeIps('2001:DB8::1, 2001:db8:0::1/128')).toEqual(['2001:db8::1/128']);
+    });
+});
+
+test('ipSortKey orders IPv4 numerically, then IPv6, then invalid values', () => {
+    const values = [
+        '2001:db8::1/128',
+        'garbage',
+        '10.0.0.10/32',
+        '10.0.0.2/32',
+        '::1/128',
+        '10.0.0.2/24',
+    ];
+    expect([...values].sort((a, b) => (ipSortKey(a) < ipSortKey(b) ? -1 : 1))).toEqual([
+        '10.0.0.2/24',
+        '10.0.0.2/32',
+        '10.0.0.10/32',
+        '::1/128',
+        '2001:db8::1/128',
+        'garbage',
+    ]);
+});
+
+test('groupUploadedLists keeps re-uploads of the same file name separate', () => {
+    const groups = groupUploadedLists([
+        row({ _key: 'a', source: 'iocs.csv', timestamp: '2026-01-01T00:00:00.000Z' }),
+        row({ _key: 'b', source: 'iocs.csv', timestamp: '2026-01-01T00:00:00.000Z' }),
+        row({ _key: 'c', source: 'iocs.csv', timestamp: '2026-02-01T00:00:00.000Z' }),
+        row({ _key: 'd' }),
+    ]);
+    expect(groups.map((g) => [g.source, g.keys])).toEqual([
+        ['iocs.csv', ['c']],
+        ['iocs.csv', ['a', 'b']],
+    ]);
+    expect(new Set(groups.map((g) => g.id)).size).toBe(2);
+});
+
+test('runWithConcurrency processes every item with bounded parallelism', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const done: number[] = [];
+    await runWithConcurrency([1, 2, 3, 4, 5, 6, 7], 3, async (item) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => {
+            setTimeout(resolve, 5);
+        });
+        done.push(item);
+        inFlight -= 1;
+    });
+    expect(done.sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(maxInFlight).toBe(3);
+});
+
+test('runWithConcurrency handles an empty list', async () => {
+    await expect(runWithConcurrency([], 4, async () => undefined)).resolves.toBeUndefined();
 });
 
 test('formatAverageDuration', () => {
