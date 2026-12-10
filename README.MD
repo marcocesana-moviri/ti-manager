@@ -101,6 +101,7 @@ ti-manager/
 ├── requirements-dev.txt              # Dipendenze Python di sviluppo (UCC + librerie dell'add-on)
 ├── moviri_ti_manager_addon/          # Technical Add-on (sorgente UCC)
 │   ├── globalConfig.json             # Definizione UCC: account, logging, modular input, REST handler
+│   ├── tests/                        # Unit test pytest dell'add-on (non inclusi nel pacchetto)
 │   └── package/
 │       ├── bin/
 │       │   ├── configs.py                       # Costanti globali (collection, timeout, chunk, reti private)
@@ -249,7 +250,7 @@ Tutte le collection risiedono in `servicesNS/nobody/moviri_ti_manager_app/storag
 | Campo        | Tipo     | Esempio                    | Descrizione                                                                                             |
 | :----------- | :------- | :------------------------- | :------------------------------------------------------------------------------------------------------ |
 | `_key`       | `string` | `203.0.113.45_32`          | Generata dalla UI sostituendo `/` con `_` nel CIDR.                                                     |
-| `ip`         | `string` | `203.0.113.45/32`          | IPv4 o subnet CIDR normalizzata.                                                                        |
+| `ip`         | `string` | `203.0.113.45/32`          | IPv4 o IPv6 in notazione CIDR (IPv6 in forma canonica compressa, es. `2001:db8::1/128`).               |
 | `target`     | `string` | `Both (F5+PaloAlto)`       | `"Both (F5+PaloAlto)"` oppure `"F5"`. **Se assente o vuoto vale `Both`**; altri valori vengono ignorati (warning nei log). |
 | `user`       | `string` | `admin`                    | Utente Splunk che ha inserito la voce.                                                                  |
 | `reason`     | `string` | `INC-4921 Brute force`     | Motivazione (default `"No reason provided"` o `"Bulk upload"`).                                         |
@@ -303,7 +304,7 @@ Tutti i CSV hanno una sola colonna `ip` e vengono scritti in modo atomico solo s
 
 Aprire la vista **Threat Intelligence IP Denylist**.
 
-1. **IPs:** uno o più IPv4/CIDR separati da virgola, punto e virgola o spazio (es. `198.51.100.12, 203.0.113.0/24`). Gli IPv4 senza prefisso diventano `/32`. Il form blocca l'invio con **più di 20 IP**, formati non validi o IP **già presenti**.
+1. **IPs:** uno o più indirizzi o reti IPv4/IPv6 separati da virgola, punto e virgola o spazio (es. `198.51.100.12, 203.0.113.0/24, 2001:db8::/32`). Senza prefisso un IPv4 diventa `/32` e un IPv6 `/128`; gli IPv6 vengono riscritti in forma canonica (minuscolo, compressione `::`), la stessa usata dall'add-on, così i duplicati vengono riconosciuti in ogni forma. Il form blocca l'invio con **più di 20 IP**, formati non validi o IP **già presenti**.
 2. **Reason (Optional):** riferimento al ticket o motivazione.
 3. **Target:** `Both (F5+PaloAlto)` *(default)* oppure `F5` (solo F5).
 4. **Expiration:** durata in `Minutes`, `Hours`, `Days`, oppure `Never`.
@@ -319,7 +320,7 @@ Prima di sbloccare, individuare l'origine del blocco (query 4 in §10):
 | IP proveniente da un **feed TI** o da **Splunk ES**                             | Inserirlo in **Manual Allowlist**: eliminarlo dalla denylist non basterebbe, perché il feed lo riproporrebbe.                              |
 | Singolo host legittimo dentro una **subnet ampia** bloccata (es. una `/24`)     | Inserire l'IP (`/32`) o la sotto-rete in **Manual Allowlist**: il backend scorpora automaticamente quell'intervallo dalla blacklist (§8).  |
 
-Procedura: vista **Threat Intelligence IP Allowlist** → *Add to Allowlist* → fino a 20 IP/CIDR, *Reason*, *Duration* → **Add IP(s)**. Non esiste un selettore *Target*: ogni voce vale per tutti i firewall.
+Procedura: vista **Threat Intelligence IP Allowlist** → *Add to Allowlist* → fino a 20 IP/CIDR IPv4 o IPv6, *Reason*, *Duration* → **Add IP(s)**. Non esiste un selettore *Target*: ogni voce vale per tutti i firewall.
 
 ### 6.3 Caricamento massivo (Bulk Upload)
 
@@ -336,15 +337,15 @@ ip,user,reason
 - Una **riga di intestazione** (`ip`, `ip_address` o `cidr` come primo campo), le righe che iniziano con `#`, le righe vuote e il **BOM** dei CSV salvati da Excel vengono ignorati.
 - **Fallback:** senza `User` si usa l'utente loggato; senza `Reason` il valore del campo *Reason* del form, altrimenti `"Bulk upload"`. Le virgole aggiuntive fanno parte della *Reason*.
 - **Target e scadenza** sono quelli selezionati nel form al momento del caricamento.
-- **Validazione tutto-o-niente:** se anche una sola riga contiene un IP/CIDR non valido, il caricamento è annullato e viene indicato il primo valore errato.
+- **Validazione tutto-o-niente:** se anche una sola riga contiene un IP/CIDR (IPv4 o IPv6) non valido, il caricamento è annullato e viene indicato il primo valore errato.
 - **Deduplica:** IP già presenti nella collection o ripetuti nel file vengono ignorati. Il salvataggio avviene in batch da **1.000** voci.
 - **Tracciamento:** ogni voce riceve in `source` il nome del file, per poter revocare l'intera lista.
 
 ### 6.4 Ricerca, revoca e rimozione di liste
 
-1. **Ricerca e ordinamento:** la ricerca (debounce 300 ms) filtra su IP, Target, Source, User e Reason. Le colonne si ordinano cliccando l'intestazione (crescente → decrescente → nessun ordinamento); gli IP sono ordinati numericamente, le date cronologicamente.
-2. **Delete Selected (N):** selezione di righe (o dell'intera pagina) ed eliminazione previa conferma, in blocchi da 100 chiavi.
-3. **Uploaded Lists Management:** riepilogo dei file caricati (*File Name*, *Subnets Count*, *Uploaded By*, *Date*) con **Remove Entire List**.
+1. **Ricerca e ordinamento:** la ricerca (debounce 300 ms) filtra su IP, Target, Source, User e Reason. Le colonne si ordinano cliccando l'intestazione (crescente → decrescente → nessun ordinamento); gli IP sono ordinati numericamente (prima IPv4, poi IPv6), le date cronologicamente.
+2. **Delete Selected (N):** selezione di righe (o dell'intera pagina) ed eliminazione previa conferma, in blocchi da 100 chiavi con al massimo 4 richieste contemporanee verso splunkd.
+3. **Uploaded Lists Management:** un riepilogo per ogni caricamento (*File Name*, *Subnets Count*, *Uploaded By*, *Date*) con **Remove Entire List**. Caricamenti successivi di un file con lo stesso nome compaiono come liste distinte e possono essere rimossi separatamente.
 
 ### 6.5 Scadenze (Expiration)
 
@@ -560,7 +561,7 @@ Per verificare se un IP appartiene a una subnet bloccata usare la ricerca IP/CID
 | IP rimosso dalla Manual Denylist ma ancora bloccato                                | È presente anche in un feed o in `es_automatic_detection` (query 4): aggiungerlo alla Manual Allowlist. Oppure il merge input non ha ancora eseguito il ciclo successivo.        |
 | Voce scaduta ancora visibile nella UI                                              | Comportamento atteso: non è più applicata ai firewall. Abilitare la saved search di purge per eliminarla dalla collection.                                                       |
 | Collection di output modificata a mano                                             | Viene riallineata alla riconciliazione successiva (max 6 h). Per forzarla subito, cancellare `lookups/master/state_<target>_<input>.json`.                                       |
-| Upload bulk rifiutato con `Found N invalid CIDR formats`                           | Almeno una riga non contiene un IPv4/CIDR valido (anche IPv6 non è supportato dalla UI): correggere il file indicato dal primo valore errato.                                     |
+| Upload bulk rifiutato con `Found N invalid CIDR formats`                           | Almeno una riga non contiene un indirizzo/CIDR IPv4 o IPv6 valido: correggere il file a partire dal primo valore errato indicato.                                                 |
 
 ---
 
@@ -572,7 +573,8 @@ Per verificare se un IP appartiene a una subnet bloccata usare la ricerca IP/CID
 ./project_manager.sh help               # elenco comandi e configurazione corrente
 
 ./project_manager.sh venv-all           # venv Python 3.9.20 (pyenv) + dipendenze di sviluppo
-./project_manager.sh ta-all             # build UCC (ucc-gen build) + packaging dell'add-on
+./project_manager.sh ta-test            # unit test dell'add-on (pytest)
+./project_manager.sh ta-all             # unit test + build UCC (ucc-gen build) + packaging dell'add-on
 ./project_manager.sh da-all             # yarn install/build + packaging della Data App
 
 ./project_manager.sh clean-output       # pulizia output/
@@ -599,11 +601,19 @@ yarn test
 yarn tsc --noEmit -p .  # type-check
 ```
 
-I componenti `manual-deny` e `manual-allow` condividono le funzioni pure in `src/ipListUtils.ts` (validazione CIDR, parsing del bulk upload, calcolo KPI, scadenze), coperte da test in `src/tests/`. **Le due copie del file devono restare identiche.**
+I componenti `manual-deny` e `manual-allow` condividono le funzioni pure in `src/ipListUtils.ts` (validazione e normalizzazione IPv4/IPv6, ordinamento IP, parsing del bulk upload, raggruppamento dei caricamenti, calcolo KPI, scadenze, esecuzione con concorrenza limitata), coperte da test in `src/tests/`. **Le due copie del file (e dei relativi test) devono restare identiche.**
 
 ### Technical Add-on
 
-- La logica è nei moduli Python di `package/bin` (vedi §2); input e pagine di configurazione sono dichiarati in `globalConfig.json` e generati da UCC (`ta-build`). Non esiste ancora una suite di test Python automatica.
+- La logica è nei moduli Python di `package/bin` (vedi §2); input e pagine di configurazione sono dichiarati in `globalConfig.json` e generati da UCC (`ta-build`).
+- **Unit test** in `moviri_ti_manager_addon/tests/` (pytest), eseguiti da `ta-test` e automaticamente da `ta-all` (un test fallito interrompe la build):
+
+  ```bash
+  source .venv/bin/activate
+  python -m pytest moviri_ti_manager_addon/tests -q
+  ```
+
+  La suite non richiede Splunk: `conftest.py` copia `package/bin` in una directory temporanea (i test non toccano mai `package/lookups`), sostituisce `solnlib`/`splunklib`/`splunktaucclib` con gli stub di `tests/_stubs/` e fornisce un KV Store in memoria (`fake_kv`). Coprono politica di retry, I/O atomico, matematica degli intervalli, scadenze, smistamento per target, ciclo completo di sincronizzazione (Tier-1/Tier-2, stato per input, audit), modular input `get_ti` e REST handler.
 - Convenzioni:
   - ogni modular input usa `ti_common.run_stanzas` (logger per stanza, livello di log da conf, gestione errori per stanza);
   - tutte le scritture su disco passano da `atomic_write_text` / `atomic_write_if_changed`;
@@ -615,7 +625,6 @@ I componenti `manual-deny` e `manual-allow` condividono le funzioni pure in `src
 
 ## 12. Limitazioni note
 
-- **IPv6 solo lato backend:** feed e motore di merge gestiscono IPv6, ma le interfacce manuali accettano solo IPv4/CIDR.
 - **Verifica TLS disabilitata** verso la porta di management della Search Head (`verify=False`), per compatibilità con certificati self-signed.
 - **Directory `lookups/` condivisa:** tutti gli input sullo stesso nodo condividono i CSV locali; più merge input dello stesso tipo puntati verso Search Head **diverse**, con collection manuali diverse, si sovrascriverebbero a vicenda i CSV manuali. Usare un nodo per Search Head.
 - **Audit su fallimenti parziali:** se un push verso il KV Store fallisce a metà, gli IP già scritti in quel ciclo non generano l'evento `added` (il ciclo successivo vede solo il lavoro residuo).
