@@ -9,7 +9,6 @@ import logging
 import os
 import socket
 import struct
-import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +32,6 @@ from configs import (
     COLLECTION_ALLOWLIST,
     COLLECTION_MANUAL_ALLOWLIST,
     COLLECTION_MANUAL_DENYLIST,
-    CONF_FILE_NAME,
     CONNECT_TIMEOUT_SECONDS,
     CSV_HEADERS,
     DEFAULT_APP_NAME,
@@ -45,6 +43,10 @@ from configs import (
     LOG_ERROR_TAG,
     LOG_INFO_TAG,
     LOG_WARNING_TAG,
+    MANUAL_DENYLIST_BOTH_CSV,
+    MANUAL_DENYLIST_F5_CSV,
+    MANUAL_TARGET_BOTH,
+    MANUAL_TARGET_F5,
     MAX_KVSTORE_WORKERS,
     READ_TIMEOUT_SECONDS,
     REQUEST_RETRIES,
@@ -52,6 +54,16 @@ from configs import (
     SELF_HEALING_INTERVAL_SECONDS,
     SPL_EXPORT_READ_TIMEOUT_SECONDS,
     STATIC_PRIVATE_NETWORKS,
+    USER_AGENT,
+)
+from ti_common import (
+    atomic_write_if_changed,
+    describe_http_error,
+    is_retryable,
+    normalize_input_name,
+    render_ip_csv,
+    retry_after_seconds,
+    run_stanzas,
 )
 
 # Primitive C-level e type alias interni
@@ -60,6 +72,14 @@ _INET_PTON = socket.inet_pton
 _AF_INET = socket.AF_INET
 
 IpRange = Tuple[int, int]
+RemoteKeyIndex = Dict[str, List[str]]  # ip -> lista di _key presenti nel KV Store
+
+# Mappa valore `target` della Manual Denylist -> CSV locale. Un target assente/vuoto vale "Both",
+# coerentemente con quanto mostrato dalla UI.
+_MANUAL_DENY_TARGET_FILES: Dict[str, str] = {
+    MANUAL_TARGET_BOTH: MANUAL_DENYLIST_BOTH_CSV,
+    MANUAL_TARGET_F5: MANUAL_DENYLIST_F5_CSV,
+}
 NetworkInput = Union[str, ipaddress.IPv4Network, ipaddress.IPv6Network]
 
 
@@ -71,7 +91,6 @@ NetworkInput = Union[str, ipaddress.IPv4Network, ipaddress.IPv6Network]
 class TargetProfile:
     """Definisce dichiarativamente il comportamento di sincronizzazione per un firewall target."""
     target_name: str
-    state_filename: str
     denylist_collection: str
     manual_collections_to_fetch: Tuple[str, ...]
     blacklist_patterns: Tuple[str, ...]
@@ -79,6 +98,11 @@ class TargetProfile:
     allowlist_collection: str = COLLECTION_ALLOWLIST
     sync_allowlist: bool = False
     export_csv_lookup: bool = False
+
+    def state_filename(self, input_name: str) -> str:
+        # Stato per singola stanza: più stanze dello stesso tipo (es. Search Head diverse)
+        # non devono condividere il checkpoint, altrimenti la seconda salterebbe sempre il sync.
+        return f"state_{self.target_name}_{input_name}.json"
 
 
 @dataclass(frozen=True)
@@ -97,7 +121,7 @@ class InputConfig:
     def from_stanza(cls, raw_name: str, stanza: Dict[str, Any]) -> InputConfig:
         return cls(
             raw_name=raw_name,
-            normalized_name=raw_name.split("/")[-1],
+            normalized_name=normalize_input_name(raw_name),
             index=stanza.get("index") or "default",
             sourcetype=stanza.get("sourcetype") or "stash",
             account_name=(stanza.get("account") or "").strip(),
@@ -136,12 +160,8 @@ class LookupDirs:
 
 
 # ==============================================================================
-# LOGGING, CREDENZIALI E I/O ATOMICO SU DISCO
+# CREDENZIALI E UTILITY
 # ==============================================================================
-
-def logger_for_input(input_name: str) -> logging.Logger:
-    return log.Logs().get_logger(f"{ADDON_NAME.lower()}_{input_name}")
-
 
 def get_account_settings(
     session_key: str, account_name: str, logger: logging.Logger
@@ -164,35 +184,6 @@ def get_account_settings(
         return None, None
 
 
-def atomic_write_if_changed(target_path: str, content: str) -> bool:
-    """
-    Scrive `content` su `target_path` in modo atomico (mkstemp + os.replace)
-    solo se il contenuto differisce da quello già presente su disco.
-    """
-    if os.path.exists(target_path):
-        try:
-            with open(target_path, "r", encoding="utf-8") as existing:
-                if existing.read() == content:
-                    return False
-        except OSError:
-            pass
-
-    target_dir = os.path.dirname(target_path)
-    prefix = f".{os.path.basename(target_path)}_"
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix, suffix=".tmp")
-    try:
-        with os.fdopen(fd, mode="w", newline="", encoding="utf-8") as tmp_file:
-            tmp_file.write(content)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, target_path)
-        return True
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-
-
 def _chunked(iterable: Iterable[Any], chunk_size: int) -> Iterator[List[Any]]:
     iterator = iter(iterable)
     while True:
@@ -204,6 +195,41 @@ def _chunked(iterable: Iterable[Any], chunk_size: int) -> Iterator[List[Any]]:
 
 def _md5_key(value: str) -> str:
     return hashlib.md5(value.encode("utf-8")).hexdigest()
+
+
+class UnparseableExpiry(ValueError):
+    pass
+
+
+def _parse_expiry_epoch(raw: Any) -> Optional[float]:
+    """
+    Converte `expirydate` in epoch (secondi). None = nessuna scadenza.
+    Supporta ISO 8601 (Manual Allow/Deny UI, es. 2026-01-01T10:00:00.000Z) ed epoch numerico
+    (es_automatic_detection). Valori vuoti o <= 0 significano "mai".
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw > 0 else None
+
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+        return value if value > 0 else None
+    except ValueError:
+        pass
+
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise UnparseableExpiry(str(raw)) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 def _hash_cidr_set(cidrs: Set[str]) -> str:
@@ -415,17 +441,29 @@ def compute_effective_networks(
     return final_bl, final_wl
 
 
+@dataclass(frozen=True)
+class CollectionDiff:
+    added_ips: Set[str]
+    removed_ips: Set[str]
+    removed_keys: List[str]  # _key reali da eliminare (anche record non scritti da questo addon)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.added_ips and not self.removed_keys
+
+
 def diff_ip_lists(
-    logger: logging.Logger, desired_ips: Set[str], current_remote_ips: Set[str]
-) -> Tuple[Set[str], Set[str]]:
-    added_ips = desired_ips - current_remote_ips
-    removed_ips = current_remote_ips - desired_ips
+    logger: logging.Logger, collection_name: str, desired_ips: Set[str], remote: RemoteKeyIndex
+) -> CollectionDiff:
+    added_ips = desired_ips.difference(remote)
+    removed_ips = {ip for ip in remote if ip not in desired_ips}
+    removed_keys = [key for ip in removed_ips for key in remote[ip]]
 
     logger.info(
-        f"{LOG_INFO_TAG} [DIFF] Computed KV Store delta "
+        f"{LOG_INFO_TAG} [DIFF] Computed KV Store delta collection={collection_name} "
         f"added={len(added_ips)} removed={len(removed_ips)} unchanged={len(desired_ips) - len(added_ips)}"
     )
-    return added_ips, removed_ips
+    return CollectionDiff(added_ips, removed_ips, removed_keys)
 
 
 # ==============================================================================
@@ -453,6 +491,7 @@ class SplunkKVStoreClient:
         session = requests.Session()
         session.auth = (username, password)
         session.verify = False
+        session.headers["User-Agent"] = USER_AGENT
         pool_size = MAX_KVSTORE_WORKERS * 2
         adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         session.mount("https://", adapter)
@@ -488,31 +527,37 @@ class SplunkKVStoreClient:
                 response.raise_for_status()
                 return response
             except requests.exceptions.RequestException as exc:
-                detail = ""
-                if getattr(exc, "response", None) is not None:
-                    detail = f" response_body={exc.response.text!r}"
+                detail = describe_http_error(exc)
+                retryable = is_retryable(exc)
 
-                if attempt < REQUEST_RETRIES:
-                    if isinstance(exc, requests.exceptions.ReadTimeout):
-                        backoff = min(RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)), 30)
-                    else:
-                        backoff = RETRY_BACKOFF_SECONDS * attempt
-
-                    self.logger.warning(
-                        f"{LOG_WARNING_TAG} [KVSTORE] Retryable error operation={operation} "
-                        f"attempt={attempt}/{REQUEST_RETRIES} backoff={backoff}s error={exc!r}{detail}"
-                    )
-                    time.sleep(backoff)
-                else:
+                # 4xx (es. 401 credenziali errate) non vengono ritentati: evita login falliti
+                # ripetuti che possono attivare il lockout dell'account di servizio.
+                if attempt >= REQUEST_RETRIES or not retryable:
                     self.logger.error(
                         f"{LOG_ERROR_TAG} [KVSTORE] Request failed permanently operation={operation} "
-                        f"attempts={REQUEST_RETRIES} error={exc!r}{detail}"
+                        f"attempts={attempt} retryable={retryable} error={exc!r}{detail}"
                     )
                     raise
+
+                if isinstance(exc, requests.exceptions.ReadTimeout):
+                    default_backoff = min(RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)), 30)
+                else:
+                    default_backoff = RETRY_BACKOFF_SECONDS * attempt
+                backoff = retry_after_seconds(exc) or default_backoff
+
+                self.logger.warning(
+                    f"{LOG_WARNING_TAG} [KVSTORE] Retryable error operation={operation} "
+                    f"attempt={attempt}/{REQUEST_RETRIES} backoff={backoff}s error={exc!r}{detail}"
+                )
+                time.sleep(backoff)
         raise RuntimeError(f"Unexpected retry exit for operation={operation}")
 
     def _iter_pages(self, collection_name: str, fields: str) -> Generator[List[Dict[str, Any]], None, None]:
-        """Paginazione con dimensione pagina controllata e proiezione esplicita dei campi."""
+        """
+        Paginazione con dimensione pagina controllata e proiezione esplicita dei campi.
+        L'ordinamento esplicito su _key rende skip/limit deterministico: senza `sort` il KV Store
+        non garantisce un ordine stabile tra pagine (record persi o duplicati).
+        """
         url = self._collection_url(collection_name)
 
         def fetch_page(skip_offset: int) -> List[Dict[str, Any]]:
@@ -520,7 +565,12 @@ class SplunkKVStoreClient:
                 "GET",
                 url,
                 operation=f"fetch_page(collection={collection_name}, skip={skip_offset})",
-                params={"limit": KVSTORE_READ_PAGE_SIZE, "skip": skip_offset, "fields": fields},
+                params={
+                    "limit": KVSTORE_READ_PAGE_SIZE,
+                    "skip": skip_offset,
+                    "fields": fields,
+                    "sort": "_key",
+                },
             )
             return resp.json() or []
 
@@ -570,110 +620,106 @@ class SplunkKVStoreClient:
                 json=chunk,
             )
 
-        if len(chunks) == 1:
-            push_chunk(chunks[0])
-        else:
-            with ThreadPoolExecutor(max_workers=MAX_KVSTORE_WORKERS) as executor:
-                for future in [executor.submit(push_chunk, c) for c in chunks]:
-                    future.result()
+        self._run_chunked(chunks, push_chunk)
 
-    def download_manual_list(self, collection_name: str, dirs: LookupDirs) -> None:
+    def download_manual_list(self, collection_name: str, dirs: LookupDirs, now_ts: float) -> None:
         """
-        Scarica una collection sorgente dal KV Store.
-        Aggiorna il file su disco solo se il contenuto differisce, preservando i timestamp OS
-        quando non ci sono variazioni reali.
+        Scarica una collection sorgente (manuale/ES) dal KV Store in CSV locali, escludendo le
+        voci scadute. I file vengono riscritti solo se il contenuto cambia, preservando l'mtime
+        usato dal rilevamento modifiche Tier-1.
         """
         start_time = time.perf_counter()
         is_manual_denylist = collection_name == COLLECTION_MANUAL_DENYLIST
-        fields = "ip,target" if is_manual_denylist else "ip"
+        fields = "ip,target,expirydate" if is_manual_denylist else "ip,expirydate"
         save_dir = dirs.whitelists if collection_name == COLLECTION_MANUAL_ALLOWLIST else dirs.blacklists
 
-        total_records = 0
-        updated_files = 0
-
         if is_manual_denylist:
-            ips_both: List[str] = []
-            ips_f5: List[str] = []
-
-            for page in self._iter_pages(collection_name, fields):
-                total_records += len(page)
-                for item in page:
-                    ip = item.get("ip")
-                    if not ip:
-                        continue
-                    target = item.get("target")
-                    if target == "Both (F5+PaloAlto)":
-                        ips_both.append(ip)
-                    elif target == "F5":
-                        ips_f5.append(ip)
-
-            both_content = "ip\n" + ("\n".join(ips_both) + "\n" if ips_both else "")
-            f5_content = "ip\n" + ("\n".join(ips_f5) + "\n" if ips_f5 else "")
-
-            if atomic_write_if_changed(
-                os.path.join(save_dir, f"{collection_name}_f5_paloalto.csv"), both_content
-            ):
-                updated_files += 1
-            if atomic_write_if_changed(
-                os.path.join(save_dir, f"{collection_name}_f5.csv"), f5_content
-            ):
-                updated_files += 1
+            ips_by_file: Dict[str, List[str]] = {name: [] for name in _MANUAL_DENY_TARGET_FILES.values()}
         else:
-            ips_all: List[str] = []
-            for page in self._iter_pages(collection_name, fields):
-                total_records += len(page)
-                ips_all.extend(item["ip"] for item in page if item.get("ip"))
+            ips_by_file = {f"{collection_name}.csv": []}
+        default_file = next(iter(ips_by_file))
 
-            content = "ip\n" + ("\n".join(ips_all) + "\n" if ips_all else "")
-            if atomic_write_if_changed(os.path.join(save_dir, f"{collection_name}.csv"), content):
-                updated_files += 1
+        total_records = expired = unknown_target = unparseable_expiry = 0
+
+        for page in self._iter_pages(collection_name, fields):
+            total_records += len(page)
+            for item in page:
+                ip = item.get("ip")
+                if not ip:
+                    continue
+
+                try:
+                    expiry_ts = _parse_expiry_epoch(item.get("expirydate"))
+                except UnparseableExpiry:
+                    expiry_ts = None  # nel dubbio si mantiene la voce (comportamento precedente)
+                    unparseable_expiry += 1
+                if expiry_ts is not None and expiry_ts <= now_ts:
+                    expired += 1
+                    continue
+
+                if is_manual_denylist:
+                    target = item.get("target") or MANUAL_TARGET_BOTH
+                    filename = _MANUAL_DENY_TARGET_FILES.get(target)
+                    if filename is None:
+                        unknown_target += 1
+                        continue
+                    ips_by_file[filename].append(ip)
+                else:
+                    ips_by_file[default_file].append(ip)
+
+        updated_files = sum(
+            atomic_write_if_changed(os.path.join(save_dir, filename), render_ip_csv(ips))
+            for filename, ips in ips_by_file.items()
+        )
+
+        if unknown_target or unparseable_expiry:
+            self.logger.warning(
+                f"{LOG_WARNING_TAG} [DOWNLOAD] Skipped or kept questionable records "
+                f"collection={collection_name} unknown_target_skipped={unknown_target} "
+                f"unparseable_expiry_kept={unparseable_expiry}"
+            )
 
         elapsed = time.perf_counter() - start_time
         self.logger.info(
             f"{LOG_INFO_TAG} [DOWNLOAD] Collection synced collection={collection_name} "
-            f"records={total_records} files_updated={updated_files} elapsed={elapsed:.2f}s"
+            f"records={total_records} expired_skipped={expired} files_updated={updated_files} "
+            f"elapsed={elapsed:.2f}s"
         )
 
-    def fetch_collection_ips(self, collection_name: str) -> Set[str]:
+    def fetch_collection_index(self, collection_name: str) -> RemoteKeyIndex:
+        """Indice ip -> [_key] dello stato remoto, per eliminare i record tramite la loro _key reale."""
         start_time = time.perf_counter()
-        existing_ips: Set[str] = set()
+        index: RemoteKeyIndex = {}
+        records = 0
 
-        for page in self._iter_pages(collection_name, fields="ip"):
-            existing_ips.update(item["ip"] for item in page if item.get("ip"))
+        for page in self._iter_pages(collection_name, fields="_key,ip"):
+            for item in page:
+                ip, key = item.get("ip"), item.get("_key")
+                if ip and key:
+                    index.setdefault(ip, []).append(key)
+                    records += 1
 
         elapsed = time.perf_counter() - start_time
         self.logger.info(
             f"{LOG_INFO_TAG} [KVSTORE] Remote state loaded collection={collection_name} "
-            f"records={len(existing_ips)} elapsed={elapsed:.2f}s"
+            f"records={records} unique_ips={len(index)} elapsed={elapsed:.2f}s"
         )
-        return existing_ips
+        return index
 
-    def replace_collection_ips(self, collection_name: str, whitelist_ips: Set[str]) -> None:
-        start_time = time.perf_counter()
-        self._request(
-            "DELETE",
-            self._collection_url(collection_name),
-            operation=f"truncate_collection(collection={collection_name})",
-            allow_404=True,
-        )
-        self._batch_insert_ips(collection_name, whitelist_ips)
+    def _run_chunked(self, chunks: List[List[Any]], worker: Any) -> None:
+        if len(chunks) == 1:
+            worker(chunks[0])
+            return
+        with ThreadPoolExecutor(max_workers=MAX_KVSTORE_WORKERS) as executor:
+            for future in [executor.submit(worker, c) for c in chunks]:
+                future.result()
 
-        elapsed = time.perf_counter() - start_time
-        self.logger.info(
-            f"{LOG_INFO_TAG} [KVSTORE] Allowlist synchronized collection={collection_name} "
-            f"records={len(whitelist_ips)} elapsed={elapsed:.2f}s"
-        )
-
-    def sync_collection_diff(
-        self, collection_name: str, added_ips: Set[str], removed_ips: Set[str]
-    ) -> None:
+    def apply_diff(self, collection_name: str, diff: CollectionDiff) -> None:
+        """Applica il delta: prima le rimozioni (per _key reale), poi gli inserimenti (upsert idempotente)."""
         start_time = time.perf_counter()
         base_url = self._collection_url(collection_name)
 
-        if removed_ips:
-            keys_gen = (_md5_key(ip) for ip in removed_ips)
-            delete_chunks = list(_chunked(keys_gen, KVSTORE_DELETION_CHUNK_SIZE))
-
+        if diff.removed_keys:
             def delete_chunk(keys: List[str]) -> None:
                 encoded_query = urllib.parse.quote(json.dumps({"_key": {"$in": keys}}))
                 self._request(
@@ -683,20 +729,16 @@ class SplunkKVStoreClient:
                     allow_404=True,
                 )
 
-            if len(delete_chunks) == 1:
-                delete_chunk(delete_chunks[0])
-            else:
-                with ThreadPoolExecutor(max_workers=MAX_KVSTORE_WORKERS) as executor:
-                    for future in [executor.submit(delete_chunk, c) for c in delete_chunks]:
-                        future.result()
+            self._run_chunked(list(_chunked(diff.removed_keys, KVSTORE_DELETION_CHUNK_SIZE)), delete_chunk)
 
-        if added_ips:
-            self._batch_insert_ips(collection_name, added_ips)
+        if diff.added_ips:
+            self._batch_insert_ips(collection_name, diff.added_ips)
 
         elapsed = time.perf_counter() - start_time
         self.logger.info(
-            f"{LOG_INFO_TAG} [KVSTORE] Denylist diff applied collection={collection_name} "
-            f"added={len(added_ips)} removed={len(removed_ips)} elapsed={elapsed:.2f}s"
+            f"{LOG_INFO_TAG} [KVSTORE] Diff applied collection={collection_name} "
+            f"added={len(diff.added_ips)} removed={len(diff.removed_ips)} "
+            f"removed_keys={len(diff.removed_keys)} elapsed={elapsed:.2f}s"
         )
 
     def export_collection_to_csv(self, collection_name: str) -> None:
@@ -761,20 +803,55 @@ def _write_events(
     logger: logging.Logger,
 ) -> int:
     written = 0
+    failed = 0
     for event_data in logs:
         try:
             event_writer.write_event(smi.Event(data=event_data, index=index, sourcetype=sourcetype))
             written += 1
         except Exception as exc:
-            logger.error(
-                f"{LOG_ERROR_TAG} [AUDIT] Failed writing event input={input_name} error={exc!r}"
-            )
+            # Un solo log dettagliato: se stdout è chiuso (es. shutdown) fallirebbero tutti gli eventi
+            if failed == 0:
+                logger.error(
+                    f"{LOG_ERROR_TAG} [AUDIT] Failed writing event input={input_name} error={exc!r}"
+                )
+            failed += 1
+    if failed:
+        logger.error(
+            f"{LOG_ERROR_TAG} [AUDIT] Audit events not written input={input_name} "
+            f"failed={failed} written={written}"
+        )
     return written
 
 
 # ==============================================================================
 # ORCHESTRAZIONE PIPELINE DI SINCRONIZZAZIONE E ENTRYPOINT MODULAR INPUT
 # ==============================================================================
+
+def _emit_audit_events(
+    logger: logging.Logger,
+    config: InputConfig,
+    profile: TargetProfile,
+    event_writer: smi.EventWriter,
+    diff: CollectionDiff,
+) -> None:
+    written_count = 0
+    for action, ips in (("added", diff.added_ips), ("removed", diff.removed_ips)):
+        if ips:
+            written_count += _write_events(
+                config.index,
+                config.sourcetype,
+                _generate_audit_events(ips, action, profile.denylist_collection),
+                config.raw_name,
+                event_writer,
+                logger,
+            )
+
+    log.events_ingested(logger, config.raw_name, config.sourcetype, written_count, config.index)
+    logger.info(
+        f"{LOG_INFO_TAG} [AUDIT] Ingested audit events target={profile.target_name} "
+        f"count={written_count} index={config.index}"
+    )
+
 
 def _sync_kvstore_if_needed(
     logger: logging.Logger,
@@ -793,7 +870,7 @@ def _sync_kvstore_if_needed(
 
     # 1. Scarica autonomamente le collection manuali/ES richieste dal profilo target
     for collection in profile.manual_collections_to_fetch:
-        kv_client.download_manual_list(collection, dirs)
+        kv_client.download_manual_list(collection, dirs, now_ts)
 
     # 2. LIVELLO 1: Verifica rapida su metadati OS (mtime_ns + size) senza aprire i CSV
     bl_files = dirs.resolve_files(dirs.blacklists, profile.blacklist_patterns)
@@ -834,45 +911,21 @@ def _sync_kvstore_if_needed(
         )
         return
 
-    # 5. Sincronizzazione Allowlist (se prevista dal profilo)
+    # 5. Sincronizzazione Allowlist (se prevista dal profilo), differenziale: nessuna finestra vuota
     if wl_changed:
-        kv_client.replace_collection_ips(profile.allowlist_collection, new_whitelist)
+        remote_allowlist = kv_client.fetch_collection_index(profile.allowlist_collection)
+        wl_diff = diff_ip_lists(logger, profile.allowlist_collection, new_whitelist, remote_allowlist)
+        if not wl_diff.is_empty:
+            kv_client.apply_diff(profile.allowlist_collection, wl_diff)
 
     # 6. Calcolo delta contro lo stato reale KV Store e push incrementale
     if bl_changed:
-        remote_blacklist = kv_client.fetch_collection_ips(profile.denylist_collection)
-        added_ips, removed_ips = diff_ip_lists(logger, new_blacklist, remote_blacklist)
+        remote_blacklist = kv_client.fetch_collection_index(profile.denylist_collection)
+        bl_diff = diff_ip_lists(logger, profile.denylist_collection, new_blacklist, remote_blacklist)
 
-        if added_ips or removed_ips:
-            kv_client.sync_collection_diff(profile.denylist_collection, added_ips, removed_ips)
-
-            written_count = 0
-            if added_ips:
-                written_count += _write_events(
-                    config.index,
-                    config.sourcetype,
-                    _generate_audit_events(added_ips, "added", profile.denylist_collection),
-                    config.raw_name,
-                    event_writer,
-                    logger,
-                )
-            if removed_ips:
-                written_count += _write_events(
-                    config.index,
-                    config.sourcetype,
-                    _generate_audit_events(removed_ips, "removed", profile.denylist_collection),
-                    config.raw_name,
-                    event_writer,
-                    logger,
-                )
-
-            log.events_ingested(
-                logger, config.raw_name, config.sourcetype, written_count, config.index
-            )
-            logger.info(
-                f"{LOG_INFO_TAG} [AUDIT] Ingested audit events target={profile.target_name} "
-                f"count={written_count} index={config.index}"
-            )
+        if not bl_diff.is_empty:
+            kv_client.apply_diff(profile.denylist_collection, bl_diff)
+            _emit_audit_events(logger, config, profile, event_writer, bl_diff)
 
     # 7. Salvataggio atomico del nuovo stato solo a sincronizzazione KV Store completata
     _save_state(
@@ -897,7 +950,7 @@ def _synchronize_target(
     cycle_start = time.perf_counter()
     now_ts = time.time()
     dirs = LookupDirs.initialize()
-    state_path = os.path.join(dirs.master, profile.state_filename)
+    state_path = os.path.join(dirs.master, profile.state_filename(config.normalized_name))
     prev_state = _load_state(state_path)
 
     last_reconcile_ts = float(prev_state.get("last_reconcile_ts", 0.0))
@@ -940,54 +993,42 @@ def _synchronize_target(
     )
 
 
+def _run_merge_input(
+    logger: logging.Logger,
+    config: InputConfig,
+    profile: TargetProfile,
+    session_key: str,
+    event_writer: smi.EventWriter,
+) -> None:
+    if not config.search_head or not config.account_name:
+        logger.error(
+            f"{LOG_ERROR_TAG} [CONFIG] Missing required settings input={config.normalized_name} "
+            f"search_head={config.search_head!r} account={config.account_name!r}"
+        )
+        return
+
+    username, password = get_account_settings(session_key, config.account_name, logger)
+    if not username or not password:
+        logger.error(
+            f"{LOG_ERROR_TAG} [AUTH] Missing or invalid credentials input={config.normalized_name} "
+            f"account={config.account_name}"
+        )
+        return
+
+    _synchronize_target(logger, config, profile, username, password, event_writer)
+
+
 def execute_modular_input(
     inputs: smi.InputDefinition,
     event_writer: smi.EventWriter,
     profile: TargetProfile,
 ) -> None:
     """Entrypoint comune per l'esecuzione delle stanze di un modular input di merge."""
-    session_key = inputs.metadata["session_key"]
-
-    for raw_input_name, stanza in inputs.inputs.items():
-        config = InputConfig.from_stanza(raw_input_name, stanza)
-        logger = logger_for_input(config.normalized_name)
-
-        try:
-            log_level = conf_manager.get_log_level(
-                logger=logger,
-                session_key=session_key,
-                app_name=ADDON_NAME,
-                conf_name=CONF_FILE_NAME,
-            )
-            logger.setLevel(log_level)
-            log.modular_input_start(logger, config.normalized_name)
-
-            if not config.search_head or not config.account_name:
-                logger.error(
-                    f"{LOG_ERROR_TAG} [CONFIG] Missing required settings input={config.normalized_name} "
-                    f"search_head={config.search_head!r} account={config.account_name!r}"
-                )
-                continue
-
-            username, password = get_account_settings(session_key, config.account_name, logger)
-            if not username or not password:
-                logger.error(
-                    f"{LOG_ERROR_TAG} [AUTH] Missing or invalid credentials input={config.normalized_name} "
-                    f"account={config.account_name}"
-                )
-                continue
-
-            _synchronize_target(logger, config, profile, username, password, event_writer)
-
-        except Exception as exc:
-            log.log_exception(
-                logger,
-                exc,
-                LOG_ERROR_TAG,
-                msg_before=(
-                    f"[SYNC] Unhandled exception target={profile.target_name} "
-                    f"input={config.normalized_name}: {exc}"
-                ),
-            )
-        finally:
-            log.modular_input_end(logger, config.normalized_name)
+    run_stanzas(
+        inputs,
+        f"SYNC target={profile.target_name}",
+        InputConfig.from_stanza,
+        lambda logger, config, session_key: _run_merge_input(
+            logger, config, profile, session_key, event_writer
+        ),
+    )

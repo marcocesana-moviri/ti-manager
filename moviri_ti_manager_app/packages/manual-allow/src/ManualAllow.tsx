@@ -10,23 +10,25 @@ import Modal from '@splunk/react-ui/Modal';
 
 import { defaultFetchInit } from '@splunk/splunk-utils/fetch';
 import { StyledContainer, StyledGreeting } from './ManualAllowStyles';
+import {
+    calculateExpiryDate,
+    computeKpis,
+    DurationUnit,
+    formatTimestamp,
+    IpListRow,
+    ipToNumber,
+    isValidCIDR,
+    normalizeKey,
+    parseAndNormalizeIps,
+    parseBulkUploadLines,
+} from './ipListUtils';
 
 const APP_NAME = 'moviri_ti_manager_app';
 const COLLECTION_NAME = 'manual_allowlist';
 const locale = window.location.pathname.split('/')[1] || 'en-US';
 const KV_STORE_URL = `/${locale}/splunkd/__raw/servicesNS/nobody/${APP_NAME}/storage/collections/data/${COLLECTION_NAME}`;
 
-type DurationUnit = 'm' | 'h' | 'd' | 'never';
-
-interface IPRow {
-    _key: string;
-    ip: string;
-    user: string;
-    reason: string;
-    timestamp: string;
-    expirydate: string;
-    source?: string;
-}
+type IPRow = IpListRow;
 
 interface FileListGroup {
     source: string;
@@ -45,48 +47,6 @@ const splunkFetch = (url: string, options: RequestInit = {}) => {
             ...options.headers,
         },
     });
-};
-
-const isValidCIDR = (cidr: string): boolean => {
-    const octet = '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])';
-    const cidrRegex = new RegExp(
-        `^${octet}\\.${octet}\\.${octet}\\.${octet}\\/([0-9]|[1-2][0-9]|3[0-2])$`,
-    );
-    return cidrRegex.test(cidr);
-};
-
-const parseAndNormalizeIps = (input: string): string[] => {
-    const rawIps = input
-        .split(/[\s,;]+/)
-        .map((ip) => ip.trim())
-        .filter((ip) => ip.length > 0)
-        .map((ip) => (ip.includes('/') ? ip : `${ip}/32`));
-    return Array.from(new Set(rawIps));
-};
-
-const normalizeKey = (cidr: string) => cidr.replace(/\//g, '_');
-
-const formatTimestamp = (isoString?: string) => {
-    if (!isoString) return '-';
-    const date = new Date(isoString);
-    return isNaN(date.getTime()) ? '-' : date.toLocaleString();
-};
-
-const calculateExpiryDate = (val: string, unit: DurationUnit): string => {
-    if (unit === 'never') return '';
-    const now = new Date();
-    const num = parseInt(val, 10) || 0;
-    if (num <= 0) return '';
-    if (unit === 'm') now.setMinutes(now.getMinutes() + num);
-    if (unit === 'h') now.setHours(now.getHours() + num);
-    if (unit === 'd') now.setDate(now.getDate() + num);
-    return now.toISOString();
-};
-
-const ipToNumber = (cidr: string): number => {
-    const [ip] = cidr.split('/');
-    if (!ip) return 0;
-    return ip.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
 };
 
 function useDebounce<T>(value: T, delay: number): T {
@@ -134,6 +94,7 @@ const ManualAllow: React.FC = () => {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const modalReturnFocusRef = useRef<any>(null);
+    const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
         const fetchCurrentUser = async () => {
@@ -156,6 +117,7 @@ const ManualAllow: React.FC = () => {
 
         return () => {
             if (abortControllerRef.current) abortControllerRef.current.abort();
+            if (successTimerRef.current) clearTimeout(successTimerRef.current);
         };
     }, []);
 
@@ -166,7 +128,8 @@ const ManualAllow: React.FC = () => {
 
     const showSuccess = (msg: string) => {
         setSuccessMsg(msg);
-        setTimeout(() => setSuccessMsg(null), 5000);
+        if (successTimerRef.current) clearTimeout(successTimerRef.current);
+        successTimerRef.current = setTimeout(() => setSuccessMsg(null), 5000);
     };
 
     const fetchIps = async () => {
@@ -176,14 +139,15 @@ const ManualAllow: React.FC = () => {
         abortControllerRef.current = new AbortController();
 
         try {
-            let allFetchedIps: IPRow[] = [];
+            const allFetchedIps: IPRow[] = [];
             let currentSkip = 0;
             const CHUNK_LIMIT = 50000;
             let keepFetching = true;
 
             while (keepFetching) {
                 const response = await splunkFetch(
-                    `${KV_STORE_URL}?limit=${CHUNK_LIMIT}&skip=${currentSkip}`,
+                    // sort=_key keeps skip/limit pagination stable across pages
+                    `${KV_STORE_URL}?limit=${CHUNK_LIMIT}&skip=${currentSkip}&sort=_key`,
                     { signal: abortControllerRef.current.signal },
                 );
 
@@ -195,7 +159,7 @@ const ManualAllow: React.FC = () => {
                 }
 
                 const chunk: IPRow[] = await response.json();
-                allFetchedIps = [...allFetchedIps, ...chunk];
+                allFetchedIps.push(...chunk);
 
                 if (chunk.length < CHUNK_LIMIT) keepFetching = false;
                 else currentSkip += CHUNK_LIMIT;
@@ -212,45 +176,7 @@ const ManualAllow: React.FC = () => {
         }
     };
 
-    // --- KPI Computations (Single Pass & Memoized) ---
-    const { totalActiveIps, permanentAllowsCount, averageDurationStr } = useMemo(() => {
-        const now = Date.now();
-        let activeCount = 0;
-        let permanentCount = 0;
-        let totalMs = 0;
-        let timedCount = 0;
-
-        ips.forEach((row) => {
-            const isExpired = row.expirydate && new Date(row.expirydate).getTime() <= now;
-            if (isExpired) return;
-
-            activeCount++;
-            if (!row.expirydate) {
-                permanentCount++;
-            } else if (row.timestamp) {
-                const start = new Date(row.timestamp).getTime();
-                const end = new Date(row.expirydate).getTime();
-                if (!isNaN(start) && !isNaN(end) && end > start) {
-                    totalMs += end - start;
-                    timedCount++;
-                }
-            }
-        });
-
-        let avgStr = 'N/A';
-        if (timedCount > 0) {
-            const avgHours = totalMs / timedCount / (1000 * 60 * 60);
-            if (avgHours < 1) avgStr = `${(avgHours * 60).toFixed(0)} Mins`;
-            else if (avgHours > 24) avgStr = `${(avgHours / 24).toFixed(1)} Days`;
-            else avgStr = `${avgHours.toFixed(1)} Hours`;
-        }
-
-        return {
-            totalActiveIps: activeCount,
-            permanentAllowsCount: permanentCount,
-            averageDurationStr: avgStr,
-        };
-    }, [ips]);
+    const kpis = useMemo(() => computeKpis(ips, Date.now()), [ips]);
 
     const fileLists = useMemo(() => {
         const groups: Record<string, FileListGroup> = {};
@@ -509,10 +435,7 @@ const ManualAllow: React.FC = () => {
         setError(null);
         setIsLoading(true);
 
-        const lines = text
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
+        const lines = parseBulkUploadLines(text);
 
         if (lines.length === 0) {
             setError('The selected file is empty or contains no valid data.');
@@ -528,11 +451,7 @@ const ManualAllow: React.FC = () => {
         let invalidCount = 0;
         let firstInvalid = '';
 
-        for (const line of lines) {
-            const [rawIp = '', rawUser = '', ...reasonParts] = line.split(',');
-            const rawIpTrim = rawIp.trim();
-            const ip = rawIpTrim.includes('/') ? rawIpTrim : `${rawIpTrim}/32`;
-
+        for (const { ip, user: lineUser, reason: lineReason } of lines) {
             if (!isValidCIDR(ip)) {
                 invalidCount++;
                 if (!firstInvalid) firstInvalid = ip;
@@ -540,8 +459,8 @@ const ManualAllow: React.FC = () => {
             }
 
             if (!existingIpsSet.has(ip) && !seenInFile.has(ip)) {
-                const user = rawUser.trim() || newUser.trim() || 'Unknown';
-                const reason = reasonParts.join(',').trim() || newReason.trim() || 'Bulk upload';
+                const user = lineUser || newUser.trim() || 'Unknown';
+                const reason = lineReason || newReason.trim() || 'Bulk upload';
 
                 uniqueParsedData.push({
                     _key: normalizeKey(ip),
@@ -617,7 +536,6 @@ const ManualAllow: React.FC = () => {
     };
 
     const nowMs = Date.now();
-
     return (
         <StyledContainer>
             {modalConfig && (
@@ -759,7 +677,7 @@ const ManualAllow: React.FC = () => {
                                 Total Active Allows
                             </div>
                             <div style={{ fontSize: '28px', fontWeight: 'bold' }}>
-                                {totalActiveIps}
+                                {kpis.totalActive}
                             </div>
                         </div>
                         <div style={kpiCardStyle}>
@@ -775,7 +693,7 @@ const ManualAllow: React.FC = () => {
                                 Average Allow Duration
                             </div>
                             <div style={{ fontSize: '28px', fontWeight: 'bold' }}>
-                                {averageDurationStr}
+                                {kpis.averageDuration}
                             </div>
                         </div>
                         <div style={kpiCardStyle}>
@@ -791,7 +709,7 @@ const ManualAllow: React.FC = () => {
                                 Permanent Allows
                             </div>
                             <div style={{ fontSize: '28px', fontWeight: 'bold' }}>
-                                {permanentAllowsCount}{' '}
+                                {kpis.permanentCount}{' '}
                                 <span
                                     style={{
                                         fontSize: '14px',

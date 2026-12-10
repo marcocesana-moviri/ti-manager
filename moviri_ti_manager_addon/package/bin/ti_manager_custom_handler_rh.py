@@ -1,39 +1,32 @@
-from splunktaucclib.rest_handler.admin_external import AdminExternalHandler
-
 import os
 
+from splunktaucclib.rest_handler.admin_external import AdminExternalHandler
+
+_LOOKUPS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lookups")
+)
+# get_ti scrive in lookups/{blacklists,whitelists}; la root è mantenuta per installazioni legacy
+_FEED_DIRS = ("", "blacklists", "whitelists")
+
+
 class TiManagerCustomHandler(AdminExternalHandler):
-    def __init__(self, *args, **kwargs):
-        AdminExternalHandler.__init__(self, *args, **kwargs)
-
-    def handleList(self, confInfo):
-        AdminExternalHandler.handleList(self, confInfo)
-
-    def handleEdit(self, confInfo):
-        AdminExternalHandler.handleEdit(self, confInfo)
-
-    def handleCreate(self, confInfo):
-        AdminExternalHandler.handleCreate(self, confInfo)
+    """REST handler degli input get_ti: alla rimozione elimina anche i file locali del feed."""
 
     def handleRemove(self, confInfo):
-        normalized_input_name = self.callerArgs.id
-        csv_name = f"{normalized_input_name}.csv"
-        # 2. Calcola i percorsi in cui potrebbe trovarsi il file
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        
-        # A seconda di dove è posizionato questo script (es. bin/), 
-        # risaliamo alla root dell'app per puntare alla cartella lookups
-        lookups_base_dir = os.path.abspath(os.path.join(script_dir, "..", "lookups"))
-        
-        paths_to_check = [
-            os.path.join(lookups_base_dir, csv_name),
-            os.path.join(lookups_base_dir, "blacklists", csv_name),
-            os.path.join(lookups_base_dir, "whitelists", csv_name)
-        ]
-
-        # 3. Cerca ed elimina il file se esiste
-        for csv_path in paths_to_check:
-            if os.path.exists(csv_path):
-                os.remove(csv_path)
-
+        # Prima si rimuove la stanza: se fallisce, il CSV del feed resta intatto
         AdminExternalHandler.handleRemove(self, confInfo)
+        _remove_feed_files(self.callerArgs.id)
+
+
+def _remove_feed_files(raw_input_name):
+    # basename impedisce path traversal tramite un id manipolato
+    input_name = os.path.basename(str(raw_input_name or ""))
+    if not input_name:
+        return
+
+    for sub_dir in _FEED_DIRS:
+        for filename in (f"{input_name}.csv", f".{input_name}.meta.json"):
+            try:
+                os.remove(os.path.join(_LOOKUPS_DIR, sub_dir, filename))
+            except FileNotFoundError:
+                pass

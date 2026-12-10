@@ -2,18 +2,17 @@ from __future__ import annotations
 
 from splunklib import modularinput as smi
 
-from ti_sync_core import (
+from configs import (
     COLLECTION_ALLOWLIST,
+    COLLECTION_DENYLIST_F5,
     COLLECTION_MANUAL_ALLOWLIST,
     COLLECTION_MANUAL_DENYLIST,
-    TargetProfile,
-    execute_modular_input,
 )
+from ti_sync_core import TargetProfile, execute_modular_input
 
 F5_TARGET_PROFILE = TargetProfile(
     target_name="f5",
-    state_filename="state_f5.json",
-    denylist_collection="denylist_f5",
+    denylist_collection=COLLECTION_DENYLIST_F5,
     allowlist_collection=COLLECTION_ALLOWLIST,
     manual_collections_to_fetch=(
         COLLECTION_MANUAL_DENYLIST,
