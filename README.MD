@@ -1,405 +1,513 @@
 # Moviri Threat Intelligence (TI) Manager
 
-Piattaforma Splunk composta da una **Data App Frontend (`moviri_ti_manager_app`)** e da un **Technical Add-on Backend (`moviri_ti_manager_addon`)** per l'acquisizione, l'aggregazione CIDR, la gestione manuale e la sincronizzazione differenziale di liste IP/Subnet verso apparati **F5** e **Palo Alto Networks**.
+Soluzione Splunk per la gestione centralizzata delle liste di blocco/sblocco IP verso firewall **F5** e **Palo Alto Networks**. È composta da due pacchetti Splunk distinti che comunicano tramite il **KV Store** della Search Head:
+
+| Pacchetto                     | Tipo                                  | Versione | Ruolo                                                                                                                                                 |
+| :---------------------------- | :------------------------------------ | :------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`moviri_ti_manager_app`**   | Data App (React / Splunk UI)          | 2.0.0    | Collection KV Store, interfacce di blocco/sblocco manuale, dashboard di monitoraggio, saved search (pulizia scadenze, blocco automatico da Splunk ES). |
+| **`moviri_ti_manager_addon`** | Technical Add-on (UCC, modular input) | 2.0.0    | Acquisizione dei feed TI esterni, calcolo delle liste effettive (merge CIDR + sottrazione whitelist) e sincronizzazione differenziale verso il KV Store. |
 
 ---
 
 ## Indice
 
-1. [Architettura del Sistema](#1-architettura-del-sistema)
-2. [Modello Dati e Collection KV Store](#2-modello-dati-e-collection-kv-store)
-3. [Manuale Operativo: Blocco e Sblocco Manuale](#3-manuale-operativo-blocco-e-sblocco-manuale)
-   - [Blocco Manuale (IP Denylist)](#31-blocco-manuale-ip-denylist)
-   - [Sblocco Manuale / Whitelisting (IP Allowlist)](#32-sblocco-manuale--whitelisting-ip-allowlist)
-   - [Caricamento Massivo da File (Bulk Upload)](#33-caricamento-massivo-da-file-bulk-upload)
-   - [Revoca, Ricerca e Rimozione Liste](#34-revoca-ricerca-e-rimozione-liste)
-   - [Gestione delle Scadenze (Expiration)](#35-gestione-delle-scadenze-expiration)
-4. [Ciclo di Vita End-to-End di un IP](#4-ciclo-di-vita-end-to-end-di-un-ip)
-5. [Logiche di Precedenza, Matematica CIDR e Perimetro Target](#5-logiche-di-precedenza-matematica-cidr-e-perimetro-target)
-6. [Motore di Sincronizzazione e Ottimizzazioni](#6-motore-di-sincronizzazione-e-ottimizzazioni)
-7. [Build, Packaging e Manutenzione](#7-build-packaging-e-manutenzione)
-8. [Audit, Monitoraggio e Troubleshooting](#8-audit-monitoraggio-e-troubleshooting)
+1. [Architettura](#1-architettura)
+2. [Struttura del repository](#2-struttura-del-repository)
+3. [Requisiti e topologia di deploy](#3-requisiti-e-topologia-di-deploy)
+4. [Installazione e configurazione](#4-installazione-e-configurazione)
+5. [Modello dati](#5-modello-dati)
+6. [Manuale operativo: blocco e sblocco manuale](#6-manuale-operativo-blocco-e-sblocco-manuale)
+7. [Ciclo di vita end-to-end di un IP](#7-ciclo-di-vita-end-to-end-di-un-ip)
+8. [Precedenze, matematica CIDR e profili target](#8-precedenze-matematica-cidr-e-profili-target)
+9. [Motore di sincronizzazione e resilienza](#9-motore-di-sincronizzazione-e-resilienza)
+10. [Audit, monitoraggio e troubleshooting](#10-audit-monitoraggio-e-troubleshooting)
+11. [Sviluppo, build e packaging](#11-sviluppo-build-e-packaging)
+12. [Limitazioni note](#12-limitazioni-note)
 
 ---
 
-## 1. Architettura del Sistema
-
-L'ecosistema è suddiviso in due componenti Splunk disaccoppiati che comunicano tramite il **KV Store** del Search Head:
+## 1. Architettura
 
 ```mermaid
 flowchart TD
-    subgraph UI["Frontend: moviri_ti_manager_app (React / Splunk UI)"]
-        MD["ManualDeny.tsx<br/>(Threat Intelligence IP Denylist)"]
-        MA["ManualAllow.tsx<br/>(Threat Intelligence IP Allowlist)"]
+    subgraph UI["Data App: moviri_ti_manager_app"]
+        MD["Manual Denylist<br/>(ManualDeny.tsx)"]
+        MA["Manual Allowlist<br/>(ManualAllow.tsx)"]
+        MON["Dashboard<br/>TI Manager - Monitor"]
+        SS_ES["Saved search<br/>Block IPs from ES detections"]
+        SS_PURGE["Saved search<br/>Purge expired manual entries"]
     end
 
-    subgraph EXT["Sorgenti Esterne & Splunk ES"]
-        FEEDS["Feed TI Esterni<br/>(HTTP / HTTPS)"]
-        ES["Splunk Enterprise Security<br/>(Correlation Searches)"]
+    subgraph EXT["Sorgenti esterne"]
+        FEEDS["Feed TI<br/>(HTTP / HTTPS)"]
+        RISK["Splunk ES<br/>(index=risk)"]
     end
 
-    subgraph KVS_IN["Splunk KV Store — Collection di Input"]
+    subgraph KVS_IN["KV Store — collection sorgente"]
         K_MD[("manual_denylist")]
         K_MA[("manual_allowlist")]
         K_ES[("es_automatic_detection")]
     end
 
-    subgraph TA["Backend: moviri_ti_manager_addon (Modular Inputs)"]
-        GET_TI["get_ti_helper.py<br/>(Polling Feed & HTTP 304 Cache)"]
+    subgraph TA["Technical Add-on: moviri_ti_manager_addon"]
+        GET_TI["get_ti<br/>(download feed)"]
         CSV_BL["lookups/blacklists/*.csv"]
         CSV_WL["lookups/whitelists/*.csv"]
-        CORE["ti_sync_core.py<br/>(Two-Tier State + Range Subtraction)"]
-        F5_IN["merge_ti_f5_helper.py"]
-        PA_IN["merge_ti_paloalto_helper.py"]
+        CORE["ti_sync_core<br/>(merge CIDR, diff, audit)"]
+        F5_IN["merge_ti_f5"]
+        PA_IN["merge_ti_paloalto"]
     end
 
-    subgraph KVS_OUT["Splunk KV Store & Lookup — Output Target"]
+    subgraph KVS_OUT["KV Store / lookup — output verso i firewall"]
         K_F5[("denylist_f5")]
         L_F5["denylist_f5_managedlookup.csv"]
         K_PA[("denylist_paloalto")]
         K_AL[("allowlist")]
-        IDX[("Splunk Audit Index<br/>ti_manager:diff:*")]
+        IDX[("Indice di audit<br/>ti_manager:diff:*")]
     end
 
     MD -->|"POST / batch_save / DELETE"| K_MD
     MA -->|"POST / batch_save / DELETE"| K_MA
-    ES --> K_ES
+    RISK --> SS_ES --> K_ES
+    SS_PURGE -.->|"rimuove voci scadute"| K_MD & K_MA
 
     FEEDS --> GET_TI
-    GET_TI -->|"Blacklist feeds"| CSV_BL
-    GET_TI -->|"Whitelist feeds"| CSV_WL
+    GET_TI -->|"list_type = blacklist"| CSV_BL
+    GET_TI -->|"list_type = whitelist"| CSV_WL
 
-    K_MD -->|"Download atomico"| CORE
-    K_MA -->|"Download atomico"| CORE
-    K_ES -->|"Download atomico"| CORE
+    K_MD & K_MA & K_ES -->|"download (voci non scadute)"| CORE
     CSV_BL --> CORE
     CSV_WL --> CORE
-
     F5_IN --> CORE
     PA_IN --> CORE
 
-    CORE -->|"Diff incrementale"| K_F5
+    CORE -->|"diff incrementale"| K_F5
     CORE -->|"SPL outputlookup (time=now)"| L_F5
-    CORE -->|"Diff incrementale"| K_PA
-    CORE -->|"Full replace"| K_AL
-    CORE -->|"Eventi added / removed"| IDX
+    CORE -->|"diff incrementale"| K_PA
+    CORE -->|"diff incrementale"| K_AL
+    CORE -->|"eventi added / removed"| IDX
 ```
 
-### Componenti principali
-
-| Componente                  | Percorso                                      | Ruolo                                                                                                               |
-| :-------------------------- | :-------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ |
-| **Manual Deny UI**          | `ManualDeny.tsx`                              | Interfaccia React per blocco manuale singoli IP/CIDR, bulk upload, target selection e rimozione.                    |
-| **Manual Allow UI**         | `ManualAllow.tsx`                             | Interfaccia React per sblocco manuale / eccezioni in whitelist globale e bulk upload.                               |
-| **Feed Collector**          | `package/bin/get_ti_helper.py`                | Scarica feed TI esterni in streaming con caching HTTP (`ETag`/`Last-Modified`) e scrive CSV atomici.                |
-| **Sync Core Engine**        | `package/bin/ti_sync_core.py`                 | Libreria condivisa per caching a 2 livelli, algebra degli intervalli IPv4/IPv6, sync KV Store e audit.              |
-| **F5 Merge Input**          | `package/bin/merge_ti_f5_helper.py`           | Modular input schedulabile per la sincronizzazione di `denylist_f5`, `allowlist` e `denylist_f5_managedlookup.csv`. |
-| **Palo Alto Merge Input**   | `package/bin/merge_ti_paloalto_helper.py`     | Modular input schedulabile per la sincronizzazione di `denylist_paloalto`.                                          |
-| **Custom REST Handler**     | `package/bin/ti_manager_custom_handler_rh.py` | Rimuove automaticamente i CSV locali associati quando una stanza `get_ti` viene eliminata dalla UI.                 |
-| **Configurazione Centrale** | `package/bin/configs.py`                      | Costanti globali, nomi collection, timeout, chunk size e `STATIC_PRIVATE_NETWORKS`.                                 |
+**Flusso in sintesi:** gli analisti (o Splunk ES) scrivono nelle collection sorgente; l'add-on scarica a intervalli regolari collection e feed esterni in CSV locali, calcola le reti effettivamente da bloccare per ciascun firewall (la whitelist vince sempre) e applica al KV Store **solo le differenze**, registrando un evento di audit per ogni IP aggiunto o rimosso. I firewall leggono le collection/lookup di output.
 
 ---
 
-## 2. Modello Dati e Collection KV Store
+## 2. Struttura del repository
 
-Tutte le collection risiedono nel namespace `servicesNS/nobody/moviri_ti_manager_app/storage/collections/data/<collection>`.
+```text
+ti-manager/
+├── README.MD                         # Questa documentazione
+├── project_manager.sh                # Build/packaging di entrambi i pacchetti (vedi §11)
+├── requirements-dev.txt              # Dipendenze Python di sviluppo (UCC + librerie dell'add-on)
+├── moviri_ti_manager_addon/          # Technical Add-on (sorgente UCC)
+│   ├── globalConfig.json             # Definizione UCC: account, logging, modular input, REST handler
+│   └── package/
+│       ├── bin/
+│       │   ├── configs.py                       # Costanti globali (collection, timeout, chunk, reti private)
+│       │   ├── ti_common.py                     # Ciclo di vita stanze, logging, I/O atomico, politica di retry
+│       │   ├── get_ti_helper.py                 # Modular input get_ti (download feed)
+│       │   ├── ti_sync_core.py                  # Motore di merge/diff condiviso dai merge input
+│       │   ├── merge_ti_f5_helper.py            # Profilo target F5
+│       │   ├── merge_ti_paloalto_helper.py      # Profilo target Palo Alto
+│       │   └── ti_manager_custom_handler_rh.py  # REST handler: pulizia file alla rimozione di un get_ti
+│       ├── lib/requirements.txt      # Librerie impacchettate (splunktaucclib, splunk-sdk, solnlib)
+│       └── lookups/                  # Directory di lavoro a runtime (blacklists/, whitelists/, master/)
+├── moviri_ti_manager_app/            # Data App (monorepo Yarn workspaces)
+│   └── packages/
+│       ├── manual-deny/              # Componente React "Manual Denylist" (@splunk/manual-deny)
+│       ├── manual-allow/             # Componente React "Manual Allowlist" (@splunk/manual-allow)
+│       └── moviri-ti-manager-app/    # App Splunk: pagine, collections.conf, transforms.conf,
+│                                     # savedsearches.conf, dashboard, nav
+├── output/                           # (generato) build UCC dell'add-on
+└── deliverables/                     # (generato) pacchetti .tar.gz pronti per il deploy
+```
 
-### Collection di Input (Gestite da Operatori / Splunk ES)
+> I file `<input>.py` dei modular input (`get_ti.py`, `merge_ti_f5.py`, …) e i REST handler `*_rh_*.py` vengono **generati da UCC** in `output/` a partire da `globalConfig.json`: la logica va modificata solo nei file `*_helper.py`, `ti_sync_core.py` e `ti_common.py`.
+
+---
+
+## 3. Requisiti e topologia di deploy
+
+### Requisiti
+
+- Splunk Enterprise con **KV Store** attivo sulla Search Head che ospita la Data App.
+- Runtime Python 3 per i modular input (`python.version = python3`); l'ambiente di sviluppo usa Python **3.9.20**.
+- Raggiungibilità di rete:
+  - dal nodo che esegue l'add-on verso gli URL dei feed TI (HTTP/HTTPS, eventuale proxy tramite le variabili d'ambiente standard `HTTPS_PROXY`/`HTTP_PROXY` di `requests`);
+  - dal nodo che esegue l'add-on verso la **porta di management** (default `8089`) della Search Head.
+- Un **utente Splunk di servizio** con permessi di lettura/scrittura sulle collection dell'app `moviri_ti_manager_app` e di esecuzione di ricerche (per l'export `outputlookup` del profilo F5).
+
+### Dove installare
+
+| Pacchetto                 | Dove                                                                    | Note                                                                                                                                                                       |
+| :------------------------ | :---------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `moviri_ti_manager_app`   | Search Head (o cluster di Search Head)                                  | Contiene le collection KV Store e le interfacce per gli analisti.                                                                                                           |
+| `moviri_ti_manager_addon` | **Un solo nodo** che esegue i modular input (Search Head o Heavy Forwarder) | Gli input parlano con la Search Head via REST (`search_head`/`search_head_port`), quindi l'add-on non deve necessariamente risiedere sulla Search Head. Evitare di abilitare gli stessi input su più nodi (es. su tutti i membri di un cluster): ogni nodo calcolerebbe e applicherebbe gli stessi diff. |
+
+Gli eventi di audit vengono scritti dal nodo che esegue l'add-on nell'indice configurato sull'input: l'indice deve esistere su indexer/nodo di destinazione.
+
+---
+
+## 4. Installazione e configurazione
+
+### 4.1 Data App `moviri_ti_manager_app`
+
+1. Installare il pacchetto `moviri_ti_manager_app-<versione>.tar.gz` (da `deliverables/`) sulla Search Head.
+2. Verificare che le collection elencate in §5 siano presenti (*Settings → Lookups* / `| inputlookup <collection>`).
+3. Valutare l'abilitazione delle saved search, **disabilitate per default** (vedi §4.3).
+4. Navigazione dell'app: **Manual Denylist** (vista di default), **Manual Allowlist**, **TI Manager - Monitor**.
+
+### 4.2 Technical Add-on `moviri_ti_manager_addon`
+
+Dopo l'installazione, aprire l'add-on in Splunk Web.
+
+#### Configuration → Account
+
+Credenziali usate dai merge input per autenticarsi alla Search Head (Basic auth sulla porta di management).
+
+| Campo             | Descrizione                                                                     |
+| :---------------- | :------------------------------------------------------------------------------ |
+| `Account name`    | Nome univoco dell'account (referenziato dai merge input).                       |
+| `Splunk Username` | Utente di servizio (vedi requisiti).                                            |
+| `Splunk Password` | Password; salvata cifrata in `storage/passwords` da UCC e mai scritta nei log. |
+
+> Una password errata produce un errore `401` che **non viene ritentato**, per evitare tentativi di login ripetuti che potrebbero bloccare l'account (lockout).
+
+#### Configuration → Logging
+
+Livello di log dei modular input (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). I log sono scritti in `$SPLUNK_HOME/var/log/splunk/moviri_ti_manager_addon_<nome_input>.log` e indicizzati in `_internal`.
+
+#### Input `get_ti` — Get Threat Intelligence
+
+Scarica un feed esterno e lo salva in `lookups/blacklists/<nome>.csv` o `lookups/whitelists/<nome>.csv`.
+
+| Campo                         | Obbligatorio | Descrizione                                                                                                       |
+| :---------------------------- | :----------- | :---------------------------------------------------------------------------------------------------------------- |
+| `Threat Intelligence Name`    | Sì           | Inizia con una lettera, solo caratteri alfanumerici e `_` (max 100). È anche il nome del CSV locale.             |
+| `Description`                 | Sì           | Descrizione libera.                                                                                               |
+| `Interval`                    | Sì           | Intervallo di polling in secondi (default `300`).                                                                 |
+| `Threat Intelligence URL`     | Sì           | URL `http://` o `https://` del feed.                                                                              |
+| `List Type`                   | Sì           | `Blacklist` (IP da bloccare) o `Whitelist` (IP da non bloccare mai). Default `Blacklist`.                         |
+| `IP matching regex`           | Sì           | Regex applicata a ogni riga del feed per estrarre l'IP (vedi sotto).                                              |
+
+**Regole della regex** (`re.search` su ogni riga non vuota e non commentata con `#`):
+
+- **nessun gruppo** → viene usato l'intero match come IP/CIDR;
+- **gruppo 1** → indirizzo IP; **gruppo 2 opzionale** → lunghezza del prefisso CIDR (il risultato è `gruppo1/gruppo2`).
+
+| Formato del feed                     | Regex suggerita                                         |
+| :----------------------------------- | :------------------------------------------------------ |
+| `203.0.113.7` (un IP per riga)       | `^(\d{1,3}(?:\.\d{1,3}){3})`                            |
+| `198.51.100.0/24 ; SBL12345`         | `^(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?`              |
+| `"203.0.113.7","malware","2026-…"`   | `"(\d{1,3}(?:\.\d{1,3}){3})"`                           |
+
+Gli IP estratti vengono normalizzati in CIDR canonico (`/32` per IPv4 singoli, `/128` per IPv6) e deduplicati. Valori che non corrispondono alla regex o non sono IP validi vengono scartati e conteggiati nei log (`regex_fails`, `invalid_ips`).
+
+Validazioni lato add-on: la regex deve essere compilabile e il nome non può coincidere con i file riservati alle collection (`manual_denylist`, `manual_denylist_f5`, `manual_denylist_f5_paloalto`, `manual_allowlist`, `es_automatic_detection`).
+
+**Rimozione:** eliminando un input `get_ti`, il REST handler personalizzato cancella anche il CSV del feed e il relativo file di cache: al ciclo di merge successivo i suoi IP spariscono dai firewall.
+
+#### Input `merge_ti_f5` e `merge_ti_paloalto`
+
+Calcolano e sincronizzano le liste di un firewall (le differenze tra i due profili sono in §8).
+
+| Campo                           | Obbligatorio | Descrizione                                                                                              |
+| :------------------------------ | :----------- | :------------------------------------------------------------------------------------------------------- |
+| `Name`                          | Sì           | Nome univoco dell'input (determina anche il file di stato `state_<target>_<nome>.json`).                 |
+| `Interval`                      | Sì           | Intervallo di esecuzione in secondi (default `300`).                                                     |
+| `Account to use`                | Sì           | Account configurato in *Configuration → Account*.                                                         |
+| `Index`                         | No           | Indice per gli eventi di audit (default `default`).                                                      |
+| `Sourcetype`                    | No           | Default `ti_manager:diff:f5` / `ti_manager:diff:paloalto`.                                               |
+| `Search Head IP/Hostname`       | Sì           | Host della Search Head con la Data App (senza `http://`).                                                 |
+| `Search Head Management Port`   | Sì           | Porta di management (tipicamente `8089`).                                                                |
+
+> **Best practice:** sfalsare l'esecuzione dei due merge input e dei `get_ti` (stesso intervallo ma avvio in momenti diversi) per evitare picchi di richieste REST sulla Search Head.
+
+### 4.3 Saved search della Data App
+
+| Saved search                                      | Schedulazione   | Default         | Funzione                                                                                                                                                                                                                       |
+| :------------------------------------------------ | :-------------- | :-------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[TI Manager] - Purge expired manual entries`     | ogni 5 min      | **disabilitata** | Rimuove dalle collection `manual_denylist`/`manual_allowlist` le voci con `expirydate` passata. È solo pulizia: l'add-on ignora comunque le voci scadute (§6.5).                                                                |
+| `[TI Manager] - Block IPs from ES detections`     | ogni 2 min      | **disabilitata** | Somma il `risk_score` degli oggetti di tipo `system` in `index=risk` e inserisce in `es_automatic_detection` gli IP oltre soglia (≥150 se esteri, ≥300 sempre), con scadenza di 3 giorni (7 per "VPN Bruteforce"). Rimuove le voci scadute. Registra le operazioni in `index=IPblockingV2_record`. |
+
+Prima di abilitare la ricerca ES, verificare soglie, esclusioni (reti interne, ricerche `*Antifraud*`/`*[AF]*`), l'indice di record e l'azione webhook configurata (URL di esempio da sostituire).
+
+### 4.4 Dashboard *TI Manager - Monitor*
+
+Dashboard Studio con: stato di salute dei feed `get_ti`, durata dei cicli di merge per target, variazioni nel tempo (added/removed), errori e warning recenti dell'add-on e ricerca di un IP/CIDR in tutte le collection (manuali, denylist F5/Palo Alto, allowlist).
+
+---
+
+## 5. Modello dati
+
+Tutte le collection risiedono in `servicesNS/nobody/moviri_ti_manager_app/storage/collections/data/<collection>` e sono esposte come lookup omonimi (`transforms.conf`).
+
+### Collection sorgente
 
 #### `manual_denylist`
 
-| Campo        | Tipo     | Esempio                    | Descrizione                                                                                        |
-| :----------- | :------- | :------------------------- | :------------------------------------------------------------------------------------------------- |
-| `_key`       | `string` | `203.0.113.45_32`          | Chiave primaria KV Store generata dalla UI sostituendo `/` con `_` (`cidr.replace(/\//g, '_')`).   |
-| `ip`         | `string` | `203.0.113.45/32`          | Indirizzo IPv4 o subnet CIDR normalizzata.                                                         |
-| `target`     | `string` | `Both (F5+PaloAlto)`       | Destinazione del blocco: `"Both (F5+PaloAlto)"` oppure `"F5"`.                                     |
-| `user`       | `string` | `admin`                    | Utente Splunk autenticato (rilevato da `/services/authentication/current-context`).                |
-| `reason`     | `string` | `INC-4921 Brute force`     | Motivazione operativa (default `"No reason provided"` o `"Bulk upload"`).                          |
-| `timestamp`  | `string` | `2026-11-18T14:00:00.000Z` | Data/ora UTC di inserimento in formato ISO-8601.                                                   |
-| `expirydate` | `string` | `2026-11-19T14:00:00.000Z` | Data/ora UTC di scadenza ISO-8601; stringa vuota `""` per blocco permanente (`Never`).             |
-| `source`     | `string` | `ioc_campaign.csv`         | Presente **solo** per record caricati via _Bulk Upload_ (mostrato come `Manual Entry` se assente). |
+| Campo        | Tipo     | Esempio                    | Descrizione                                                                                             |
+| :----------- | :------- | :------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `_key`       | `string` | `203.0.113.45_32`          | Generata dalla UI sostituendo `/` con `_` nel CIDR.                                                     |
+| `ip`         | `string` | `203.0.113.45/32`          | IPv4 o subnet CIDR normalizzata.                                                                        |
+| `target`     | `string` | `Both (F5+PaloAlto)`       | `"Both (F5+PaloAlto)"` oppure `"F5"`. **Se assente o vuoto vale `Both`**; altri valori vengono ignorati (warning nei log). |
+| `user`       | `string` | `admin`                    | Utente Splunk che ha inserito la voce.                                                                  |
+| `reason`     | `string` | `INC-4921 Brute force`     | Motivazione (default `"No reason provided"` o `"Bulk upload"`).                                         |
+| `timestamp`  | `string` | `2026-11-18T14:00:00.000Z` | Inserimento, ISO-8601 UTC.                                                                              |
+| `expirydate` | `string` | `2026-11-19T14:00:00.000Z` | Scadenza ISO-8601 UTC; stringa vuota = permanente (`Never`).                                            |
+| `source`     | `string` | `ioc_campaign.csv`         | Solo per voci caricate via *Bulk Upload* (nome del file).                                               |
 
 #### `manual_allowlist`
 
-Ha lo **stesso identico schema** di `manual_denylist`, ad eccezione del campo `target` (non presente perché lo sblocco in whitelist si applica sempre globalmente sia a F5 che a Palo Alto).
+Stesso schema di `manual_denylist` **senza** `target`: ogni voce vale per tutti i firewall.
 
 #### `es_automatic_detection`
 
-Popolata dalle Detection di Splunk Enterprise Security; contiene il campo `ip` utilizzato come sorgente automatica di blocco.
+| Campo        | Tipo        | Descrizione                                              |
+| :----------- | :---------- | :------------------------------------------------------- |
+| `ip`         | `string`    | IP in formato CIDR (`x.x.x.x/32`).                       |
+| `expirydate` | `timestamp` | Scadenza in epoch; `0` o vuoto = nessuna scadenza.        |
+| `insertdate` | `timestamp` | Inserimento in epoch.                                    |
 
-### Collection e Lookup di Output (Generati dal Backend)
+### Collection e lookup di output (scritti dall'add-on)
 
-| Risorsa                         | Tipo       | Schema                          | Consumatore                       |
-| :------------------------------ | :--------- | :------------------------------ | :-------------------------------- |
-| `denylist_f5`                   | KV Store   | `_key` (`md5(ip)`), `ip` (CIDR) | F5 BIG-IP / Splunk                |
-| `denylist_f5_managedlookup.csv` | CSV Lookup | `ip`, `time` (epoch `now()`)    | F5 / Consumer lookup esterni      |
-| `denylist_paloalto`             | KV Store   | `_key` (`md5(ip)`), `ip` (CIDR) | Palo Alto Networks EDL / MineMeld |
-| `allowlist`                     | KV Store   | `_key` (`md5(ip)`), `ip` (CIDR) | F5 BIG-IP / Palo Alto Networks    |
+| Risorsa                         | Tipo       | Schema                      | Consumatore                    |
+| :------------------------------ | :--------- | :-------------------------- | :----------------------------- |
+| `denylist_f5`                   | KV Store   | `_key` (`md5(ip)`), `ip`    | F5 BIG-IP                      |
+| `denylist_f5_managedlookup.csv` | CSV lookup | `ip`, `time` (epoch)        | F5 / consumer esterni          |
+| `denylist_paloalto`             | KV Store   | `_key` (`md5(ip)`), `ip`    | Palo Alto Networks (EDL)       |
+| `allowlist`                     | KV Store   | `_key` (`md5(ip)`), `ip`    | Firewall / consumer esterni    |
 
----
+Queste collection sono gestite **solo** dall'add-on: modifiche manuali vengono riallineate alla riconciliazione successiva (§9). Le rimozioni avvengono tramite la `_key` reale del record, quindi anche record inseriti con chiavi diverse vengono rimossi correttamente.
 
-## 3. Manuale Operativo: Blocco e Sblocco Manuale
+### File locali dell'add-on (`<addon>/lookups/`)
 
-### 3.1 Blocco Manuale (IP Denylist)
+| Percorso                                          | Scritto da               | Contenuto                                                      |
+| :------------------------------------------------ | :----------------------- | :------------------------------------------------------------- |
+| `blacklists/<input_get_ti>.csv`                   | `get_ti`                 | IP del feed (blacklist).                                       |
+| `whitelists/<input_get_ti>.csv`                   | `get_ti`                 | IP del feed (whitelist).                                       |
+| `{blacklists,whitelists}/.<input>.meta.json`      | `get_ti`                 | `ETag` / `Last-Modified` per le richieste condizionali.        |
+| `blacklists/manual_denylist_f5_paloalto.csv`      | merge input              | Voci manuali attive con target `Both`.                         |
+| `blacklists/manual_denylist_f5.csv`               | merge input              | Voci manuali attive con target `F5`.                           |
+| `blacklists/es_automatic_detection.csv`           | `merge_ti_paloalto`      | Detection ES attive.                                           |
+| `whitelists/manual_allowlist.csv`                 | merge input              | Voci di allowlist manuale attive.                              |
+| `master/state_<target>_<input>.json`              | merge input              | Stato di sincronizzazione (§9).                                |
 
-Aprire la vista **Threat Intelligence IP Denylist** nella Data App `moviri_ti_manager_app`.
-
-#### Procedura passo-passo (Inserimento rapido fino a 20 IP)
-
-1. **IPs:** inserire uno o più indirizzi IPv4 o subnet CIDR separati da virgola, punto e virgola o spazio (es. `198.51.100.12, 203.0.113.0/24`).
-   - Gli indirizzi IPv4 privi di prefisso vengono normalizzati automaticamente in `/32`.
-   - Il form blocca l'invio se sono inseriti **più di 20 IP**, se il formato CIDR IPv4 non è valido (`0.0.0.0/0` – `255.255.255.255/32`) o se almeno un IP è **già presente** in tabella.
-2. **Reason (Optional):** inserire il riferimento al ticket/incidente o la motivazione del blocco.
-3. **Target:** selezionare l'ambito di applicazione del blocco:
-   - `Both (F5+PaloAlto)` _(default)_: blocca l'IP su **entrambi** i firewall (F5 e Palo Alto).
-   - `F5`: blocca l'IP **esclusivamente su F5**.
-4. **Expiration:** impostare la durata del blocco (`Minutes`, `Hours`, `Days`) oppure selezionare `Never` per un blocco permanente.
-5. Cliccare su **Add IP(s)**. Il record viene salvato immediatamente nel KV Store `manual_denylist` e propagato ai firewall alla successiva esecuzione dei modular input.
-
----
-
-### 3.2 Sblocco Manuale / Whitelisting (IP Allowlist)
-
-Prima di agire per sbloccare un IP, verificare l'origine del blocco:
-
-| Origine del blocco                                                                                                        | Azione corretta da eseguire                                                                                                                                          |
-| :------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| L'IP è stato inserito per errore in **Manual Denylist**                                                                   | Eliminare il record direttamente dalla tabella **All Denied IPs** in _Manual Denylist_.                                                                              |
-| L'IP proviene da un **Feed TI esterno** o da **Splunk ES** (`es_automatic_detection`)                                     | Inserire l'IP in **Manual Allowlist**. Eliminarlo dalla denylist manuale non avrebbe effetto perché il feed continuerebbe a riproporlo.                              |
-| L'IP appartiene a una **subnet CIDR ampia** bloccata da un feed (es. un singolo host legittimo dentro una `/24` malevola) | Inserire il singolo IP (`/32`) o la sotto-rete (`/29`, `/28`, ecc.) in **Manual Allowlist**. Il backend scorporerà automaticamente quell'intervallo dalla blacklist. |
-
-#### Procedura passo-passo (Inserimento in Allowlist)
-
-1. Aprire la vista **Threat Intelligence IP Allowlist**.
-2. Nel pannello **Add to Allowlist**, inserire fino a **20 IP/CIDR** separati da virgola, spazio o punto e virgola.
-3. Compilare **Reason (Optional)** (consigliato indicare il motivo dell'eccezione).
-4. Impostare **Duration** (`Minutes`, `Hours`, `Days` o `Never`).
-5. Cliccare su **Add IP(s)**. Non è richiesto alcun selettore _Target_: ogni voce in `manual_allowlist` ha validità globale su **F5 e Palo Alto**.
+Tutti i CSV hanno una sola colonna `ip` e vengono scritti in modo atomico solo se il contenuto cambia.
 
 ---
 
-### 3.3 Caricamento Massivo da File (Bulk Upload)
+## 6. Manuale operativo: blocco e sblocco manuale
 
-Sia **Denylist** che **Allowlist** supportano l'importazione massiva tramite il pulsante **Bulk Upload** (formati ammessi: `.txt`, `.csv`).
+### 6.1 Blocco manuale (Manual Denylist)
 
-#### Formato del file
+Aprire la vista **Threat Intelligence IP Denylist**.
 
-- **Non inserire righe di intestazione** (es. niente `ip,user,reason` nella prima riga), poiché ogni riga non vuota viene validata come indirizzo IP/CIDR.
-- Struttura per riga: `IP[,User[,Reason]]`
+1. **IPs:** uno o più IPv4/CIDR separati da virgola, punto e virgola o spazio (es. `198.51.100.12, 203.0.113.0/24`). Gli IPv4 senza prefisso diventano `/32`. Il form blocca l'invio con **più di 20 IP**, formati non validi o IP **già presenti**.
+2. **Reason (Optional):** riferimento al ticket o motivazione.
+3. **Target:** `Both (F5+PaloAlto)` *(default)* oppure `F5` (solo F5).
+4. **Expiration:** durata in `Minutes`, `Hours`, `Days`, oppure `Never`.
+5. **Add IP(s):** la voce è salvata subito in `manual_denylist` e raggiunge i firewall al successivo ciclo dei merge input (entro un `interval`).
+
+### 6.2 Sblocco manuale / whitelisting (Manual Allowlist)
+
+Prima di sbloccare, individuare l'origine del blocco (query 4 in §10):
+
+| Origine del blocco                                                              | Azione corretta                                                                                                                            |
+| :------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| Voce inserita per errore in **Manual Denylist**                                 | Eliminarla dalla tabella *All Denied IPs*.                                                                                                 |
+| IP proveniente da un **feed TI** o da **Splunk ES**                             | Inserirlo in **Manual Allowlist**: eliminarlo dalla denylist non basterebbe, perché il feed lo riproporrebbe.                              |
+| Singolo host legittimo dentro una **subnet ampia** bloccata (es. una `/24`)     | Inserire l'IP (`/32`) o la sotto-rete in **Manual Allowlist**: il backend scorpora automaticamente quell'intervallo dalla blacklist (§8).  |
+
+Procedura: vista **Threat Intelligence IP Allowlist** → *Add to Allowlist* → fino a 20 IP/CIDR, *Reason*, *Duration* → **Add IP(s)**. Non esiste un selettore *Target*: ogni voce vale per tutti i firewall.
+
+### 6.3 Caricamento massivo (Bulk Upload)
+
+Disponibile in entrambe le viste (file `.txt` o `.csv`). Formato per riga: `IP[,User[,Reason]]`.
 
 ```csv
-198.51.100.10,m.rossi,Campagna Phishing Q4
+ip,user,reason
+# righe di commento ignorate
+198.51.100.10,m.rossi,Campagna phishing Q4
 203.0.113.0/24,m.rossi,Infrastruttura C2 confermata
 192.0.2.55
 ```
 
-#### Regole di elaborazione del Bulk Upload
+- Una **riga di intestazione** (`ip`, `ip_address` o `cidr` come primo campo), le righe che iniziano con `#`, le righe vuote e il **BOM** dei CSV salvati da Excel vengono ignorati.
+- **Fallback:** senza `User` si usa l'utente loggato; senza `Reason` il valore del campo *Reason* del form, altrimenti `"Bulk upload"`. Le virgole aggiuntive fanno parte della *Reason*.
+- **Target e scadenza** sono quelli selezionati nel form al momento del caricamento.
+- **Validazione tutto-o-niente:** se anche una sola riga contiene un IP/CIDR non valido, il caricamento è annullato e viene indicato il primo valore errato.
+- **Deduplica:** IP già presenti nella collection o ripetuti nel file vengono ignorati. Il salvataggio avviene in batch da **1.000** voci.
+- **Tracciamento:** ogni voce riceve in `source` il nome del file, per poter revocare l'intera lista.
 
-- **Valori di fallback:** se `User` è omesso nella riga, viene usato l'utente Splunk loggato; se `Reason` è omesso, viene usato il valore scritto nel campo _Reason_ del form oppure `"Bulk upload"`.
-- **Target e Scadenza:** vengono ereditati dai menu a tendina _Target_ (solo Denylist) e _Duration/Expiration_ selezionati nel form al momento del caricamento.
-- **Tracciamento sorgente:** tutti i record importati ricevono nel campo `source` il nome del file caricato, permettendo la successiva cancellazione in blocco dell'intera lista.
-- **Validazione atomica:** se **anche una sola riga** del file contiene un formato IP/CIDR non valido, l'intero caricamento viene annullato prima di inviare dati al KV Store, segnalando il numero di errori e il primo valore errato.
-- **Deduplica automatica:** eventuali IP già presenti nella collection o duplicati all'interno del file vengono ignorati senza generare errori. I nuovi record vengono inviati al KV Store in batch da **1.000 elementi** (`/batch_save`).
+### 6.4 Ricerca, revoca e rimozione di liste
 
----
+1. **Ricerca e ordinamento:** la ricerca (debounce 300 ms) filtra su IP, Target, Source, User e Reason. Le colonne si ordinano cliccando l'intestazione (crescente → decrescente → nessun ordinamento); gli IP sono ordinati numericamente, le date cronologicamente.
+2. **Delete Selected (N):** selezione di righe (o dell'intera pagina) ed eliminazione previa conferma, in blocchi da 100 chiavi.
+3. **Uploaded Lists Management:** riepilogo dei file caricati (*File Name*, *Subnets Count*, *Uploaded By*, *Date*) con **Remove Entire List**.
 
-### 3.4 Revoca, Ricerca e Rimozione Liste
+### 6.5 Scadenze (Expiration)
 
-In entrambe le interfacce l'operatore dispone di tre strumenti di gestione:
+Codifica nella colonna **Expiry Date**:
 
-1. **Ricerca e Ordinamento:** la barra di ricerca (con debounce a 300 ms) filtra istantaneamente su `IP`, `Target`, `Source`, `User` e `Reason`. Le intestazioni di colonna supportano l'ordinamento numerico reale per gli indirizzi IP (`ipToNumber`) e cronologico per `Timestamp` ed `Expiry Date`.
-2. **Eliminazione selettiva (`Delete Selected`):** selezionando una o più righe tramite checkbox (o il checkbox di intestazione per selezionare l'intera pagina corrente) compare il pulsante **Delete Selected (N)**. Previa conferma modale, i record vengono eliminati dal KV Store in chunk da **100 chiavi** (`DELETE ?query={"_key":{"$in":[...]}}`).
-3. **Eliminazione per file sorgente (`Uploaded Lists Management`):** se sono presenti liste caricate tramite _Bulk Upload_, sopra la tabella principale appare un riepilogo raggruppato per nome file (`File Name`, `Subnets Count`, `Uploaded By`, `Date`) con il pulsante **Remove Entire List** per revocare con un solo clic tutti gli IP associati a quel caricamento.
+- **Verde (`Never`)** — permanente;
+- **testo normale** — scade tra più di 24 ore;
+- **rosso** — scade entro 24 ore;
+- **grigio barrato (`Expired (...)`)** — scaduta.
 
----
-
-### 3.5 Gestione delle Scadenze (Expiration)
-
-Nella colonna **Expiry Date**, la UI evidenzia lo stato temporale di ogni record con codifica visiva:
-
-- **Verde (`Never`):** regola permanente senza scadenza.
-- **Testo standard:** regola attiva con scadenza superiore alle 24 ore.
-- **Rosso (`#ff4c4c`):** regola in scadenza entro le prossime **24 ore** (`<= 86.400.000 ms`).
-- **Grigio barrato (`Expired (...)`, opacità 60%):** regola la cui `expirydate` è nel passato.
-
-> **Nota Operativa Importante — Cleanup dei record scaduti:**
-> Attualmente, i record con `expirydate <= now` vengono esclusi dal calcolo delle KPI card in alto (`Total Active Denies` / `Total Active Allows`) e mostrati barrati in tabella, **ma non vengono rimossi automaticamente dal KV Store** né filtrati dal motore Python durante il sync.
-> Finché un record scaduto resta nella collection `manual_denylist` o `manual_allowlist`, **continua a essere applicato sui firewall**. Per renderne effettiva la rimozione è necessario eliminarlo dalla UI (oppure configurare una Saved Search Splunk periodica che esegua `| inputlookup manual_denylist | where isnull(expirydate) OR expirydate=="" OR strptime(expirydate, "%Y-%m-%dT%H:%M:%S.%3NZ") > now() | outputlookup manual_denylist` e analogamente per `manual_allowlist`).
+Le voci scadute **non vengono più applicate ai firewall**: a ogni ciclo i merge input scartano i record con `expirydate` passata (ISO-8601 per le collection manuali, epoch per `es_automatic_detection`) e l'IP viene rimosso dalle denylist (o, per l'allowlist, torna bloccabile) entro un `interval`. I record restano però visibili nella collection finché non vengono cancellati: per la pulizia automatica abilitare la saved search `[TI Manager] - Purge expired manual entries` (§4.3). Le KPI in alto nelle viste contano solo le voci attive.
 
 ---
 
-## 4. Ciclo di Vita End-to-End di un IP
-
-Il diagramma seguente illustra la sequenza completa dal momento in cui l'analista inserisce un blocco o uno sblocco fino all'aggiornamento sui firewall:
+## 7. Ciclo di vita end-to-end di un IP
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Analista
-    participant UI as Splunk UI (ManualDeny / ManualAllow)
-    participant KVS as Splunk KV Store (Search Head)
-    participant CORE as Modular Input (F5 / Palo Alto)
-    participant FS as Filesystem Locale (lookups/)
-    participant SPL as Search Head SPL Job
-    participant FW as Firewall (F5 / Palo Alto)
+    participant UI as Splunk UI (Manual Deny / Allow)
+    participant KVS as KV Store (Search Head)
+    participant CORE as Merge input (F5 / Palo Alto)
+    participant FS as Filesystem add-on (lookups/)
+    participant SPL as Search Head (ricerca oneshot)
+    participant FW as Firewall
 
-    Analista->>UI: Inserisce IP/CIDR + Target + Scadenza
-    UI->>UI: Normalizza IPv4 (/32) e valida CIDR
-    UI->>KVS: POST /batch_save su manual_denylist o manual_allowlist
+    Analista->>UI: IP/CIDR + Target + Scadenza
+    UI->>UI: Normalizza (/32) e valida CIDR
+    UI->>KVS: POST / batch_save su manual_denylist o manual_allowlist
 
-    Note over CORE: Scatta l'intervallo di polling (default: 300s)
-    CORE->>KVS: GET collection manuali (paginazione 10.000 rec/pag)
-    CORE->>FS: Scrittura atomica CSV solo se contenuto variato
+    Note over CORE: Scatta l'interval (default 300s)
+    CORE->>KVS: GET paginato (sort=_key) delle collection sorgente
+    CORE->>FS: Scrive i CSV delle voci non scadute (solo se cambiati)
 
-    CORE->>FS: Check Tier-1 (stat mtime_ns + size)
-    alt Nessun file modificato e < 6h dall'ultimo reconcile
-        CORE-->>CORE: Skip calcolo CIDR e skip diff KV Store
-    else File modificati o Self-Healing (ogni 6h)
-        CORE->>FS: Lettura blacklist/*.csv e whitelists/*.csv
-        CORE->>CORE: Merge intervalli + Sottrazione Whitelist
-        CORE->>FS: Check Tier-2 (SHA-256 dei CIDR risultanti)
-        alt Set CIDR effettivo invariato
-            CORE->>FS: Aggiorna state_<target>.json
-        else Set CIDR effettivo variato
-            CORE->>KVS: Replace allowlist (solo F5)
-            CORE->>KVS: GET stato attuale denylist_<target>
-            CORE->>CORE: Calcolo delta (added_ips, removed_ips)
-            CORE->>KVS: DELETE chunked ($in) + POST /batch_save
-            CORE->>SPL: Ingest eventi audit (action=added/removed)
-            CORE->>FS: Salva nuovo state_<target>.json
+    CORE->>FS: Tier-1: confronto mtime_ns + size dei CSV
+    alt Nessun file cambiato e ultima riconciliazione < 6h
+        CORE-->>CORE: Fine ciclo
+    else File cambiati o riconciliazione forzata
+        CORE->>FS: Legge blacklists/ e whitelists/
+        CORE->>CORE: Merge intervalli + sottrazione whitelist
+        CORE->>CORE: Tier-2: hash SHA-256 dei CIDR effettivi
+        alt CIDR effettivi invariati
+            CORE->>FS: Aggiorna lo stato e termina
+        else CIDR effettivi cambiati
+            CORE->>KVS: Diff + push incrementale su allowlist (solo F5)
+            CORE->>KVS: GET stato denylist_<target> (_key, ip)
+            CORE->>KVS: DELETE per _key ($in) + POST batch_save
+            CORE->>CORE: Eventi di audit added / removed
+            CORE->>FS: Salva state_<target>_<input>.json
         end
     end
 
-    opt Solo profilo F5 (export_csv_lookup = True)
-        CORE->>SPL: Oneshot SPL: outputlookup denylist_f5_managedlookup.csv (time=now)
+    opt Solo profilo F5
+        CORE->>SPL: outputlookup denylist_f5_managedlookup.csv (time=now)
     end
 
-    FW->>KVS: Polling periodico liste / EDL
+    FW->>KVS: Polling periodico delle liste
 ```
 
-### Fasi del ciclo di vita
-
-1. **Acquisizione (`T0`):** l'operatore salva il record tramite UI (o Splunk ES inserisce un rilevamento automatico). Il record è immediatamente presente nel KV Store sorgente (`manual_denylist` / `manual_allowlist`).
-2. **Download e Split per Target (`T1` — al ciclo del modular input):**
-   - `ti_sync_core.py` scarica `manual_denylist` e smista i record in due file locali:
-     - `lookups/blacklists/manual_denylist_f5_paloalto.csv` (record con `target == "Both (F5+PaloAlto)"`).
-     - `lookups/blacklists/manual_denylist_f5.csv` (record con `target == "F5"`).
-   - Scarica `manual_allowlist` in `lookups/whitelists/manual_allowlist.csv`.
-   - Se il contenuto estratto è identico al CSV già su disco, `atomic_write_if_changed` non riscrive il file, preservando il timestamp `mtime_ns` del sistema operativo.
-3. **Calcolo delle Reti Effettive (`T2`):**
-   - Tutte le whitelist locali, la `manual_allowlist` e le reti private protette (`STATIC_PRIVATE_NETWORKS`) vengono fuse in intervalli numerici continui.
-   - Tutte le blacklist applicabili al target vengono fuse e **sottratte** dagli intervalli di whitelist (`_subtract_ranges`).
-4. **Propagazione Differenziale & Audit (`T3`):**
-   - Il motore confronta il nuovo set CIDR con il contenuto reale della collection remota (`denylist_f5` o `denylist_paloalto`).
-   - Applica **solo le differenze** (`added_ips` e `removed_ips`) e scrive un evento di audit per ciascun IP aggiunto o rimosso nell'indice configurato.
-5. **Aggiornamento Timestamp Lookup F5 (`T4`):**
-   - Per il target F5 (`export_csv_lookup=True`), al termine di ogni ciclo viene eseguita la query SPL `| inputlookup denylist_f5 | eval time=now() | table ip time | outputlookup denylist_f5_managedlookup.csv` per aggiornare il campo `time` anche quando non vi sono state variazioni sugli IP.
+1. **Acquisizione:** la voce è salvata subito nella collection sorgente (dalla UI, oppure da Splunk ES tramite saved search).
+2. **Download e smistamento** (al ciclo del merge input): `manual_denylist` viene divisa in `manual_denylist_f5_paloalto.csv` (target `Both`) e `manual_denylist_f5.csv` (target `F5`); `manual_allowlist` finisce in `whitelists/`. Le voci scadute vengono escluse. Un CSV con contenuto invariato non viene riscritto (mtime preservato).
+3. **Calcolo delle reti effettive:** whitelist (feed, manuali e reti private) e blacklist applicabili al target vengono fuse in intervalli continui; la whitelist viene sottratta dalla blacklist.
+4. **Propagazione differenziale e audit:** il risultato viene confrontato con lo stato reale della collection di output; si applicano solo le differenze e si scrive un evento per ogni IP aggiunto/rimosso.
+5. **Lookup F5:** a ogni ciclo il profilo F5 rigenera `denylist_f5_managedlookup.csv` con `time=now()`, anche se gli IP non sono cambiati.
 
 ---
 
-## 5. Logiche di Precedenza, Matematica CIDR e Perimetro Target
+## 8. Precedenze, matematica CIDR e profili target
 
-### Regola di Precedenza ("Whitelist Wins")
+### "Whitelist wins"
 
-La whitelist ha **sempre precedenza assoluta** su qualsiasi blacklist (manuale, feed esterni o Splunk ES).
-Quando un IP o una sotto-rete in allowlist ricade all'interno di un blocco CIDR più ampio in blacklist, il motore `_subtract_ranges` **frammenta automaticamente la subnet bloccata** nelle sotto-reti CIDR minime complementari.
+La whitelist ha **sempre precedenza** su qualunque blacklist (manuale, feed, Splunk ES). Se un IP o una sotto-rete in whitelist ricade in un blocco più ampio, il blocco viene **frammentato** nelle sotto-reti CIDR minime complementari.
 
-**Esempio pratico di sblocco puntuale:**
+Esempio:
 
-- Blacklist (da feed esterno): `198.51.100.0/24` (256 IP)
-- Sblocco manuale in `ManualAllow`: `198.51.100.10/32`
-- Risultato calcolato e inviato ai firewall (`denylist_f5` / `denylist_paloalto`):
-  `198.51.100.0/29`, `198.51.100.8/31`, `198.51.100.11/32`, `198.51.100.12/30`, `198.51.100.16/28`, `198.51.100.32/27`, `198.51.100.64/26`, `198.51.100.128/25` (tutti i 255 IP tranne `.10`).
+- blacklist (feed): `198.51.100.0/24`
+- allowlist manuale: `198.51.100.10/32`
+- risultato inviato ai firewall: `198.51.100.0/29`, `198.51.100.8/31`, `198.51.100.11/32`, `198.51.100.12/30`, `198.51.100.16/28`, `198.51.100.32/27`, `198.51.100.64/26`, `198.51.100.128/25` (tutti gli IP tranne `.10`).
 
-### Reti Private Protette di Default (`STATIC_PRIVATE_NETWORKS`)
+### Reti private sempre in whitelist (`STATIC_PRIVATE_NETWORKS`)
 
-In `configs.py` sono definite le seguenti reti che vengono **sempre** aggiunte automaticamente alla whitelist di sistema per impedire blocchi accidentali dell'infrastruttura interna:
+`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918), `127.0.0.0/8` (loopback), `169.254.0.0/16` (link-local), `100.64.0.0/10` (CGNAT, RFC 6598). Non possono mai essere bloccate e, per il profilo F5, compaiono anche nella collection `allowlist`.
 
-- `10.0.0.0/8` (RFC 1918)
-- `172.16.0.0/12` (RFC 1918)
-- `192.168.0.0/16` (RFC 1918)
-- `127.0.0.0/8` (Loopback)
-- `169.254.0.0/16` (Link-Local)
-- `100.64.0.0/10` (Carrier-Grade NAT / RFC 6598)
+### Profili target
 
-### Confronto tra Profili Target (`F5` vs `Palo Alto`)
+| Caratteristica                    | `merge_ti_f5`                                                                                       | `merge_ti_paloalto`                                                          |
+| :-------------------------------- | :-------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| **File di stato**                 | `lookups/master/state_f5_<input>.json`                                                              | `lookups/master/state_paloalto_<input>.json`                                 |
+| **Collection denylist**           | `denylist_f5`                                                                                       | `denylist_paloalto`                                                          |
+| **Collection sorgente scaricate** | `manual_denylist`, `manual_allowlist`                                                               | `manual_denylist`, `manual_allowlist`, `es_automatic_detection`              |
+| **Sorgenti blacklist**            | **Tutti** i CSV in `blacklists/` (feed `get_ti`, `manual_denylist_f5_paloalto.csv`, `manual_denylist_f5.csv`, …) | **Solo** `manual_denylist_f5_paloalto.csv` e `es_automatic_detection.csv`     |
+| **Sorgenti whitelist**            | Tutti i CSV in `whitelists/` + reti private                                                         | Tutti i CSV in `whitelists/` + reti private                                  |
+| **Sincronizza `allowlist`**       | Sì                                                                                                  | No                                                                           |
+| **Export `*_managedlookup.csv`**  | Sì, a ogni ciclo                                                                                    | No                                                                           |
+| **Sourcetype di audit**           | `ti_manager:diff:f5`                                                                                | `ti_manager:diff:paloalto`                                                   |
 
-| Caratteristica                         | Profilo `F5` (`merge_ti_f5`)                                                                                                         | Profilo `Palo Alto` (`merge_ti_paloalto`)                                  |
-| :------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------- |
-| **File di stato locale**               | `lookups/master/state_f5.json`                                                                                                       | `lookups/master/state_paloalto.json`                                       |
-| **Collection Denylist Target**         | `denylist_f5`                                                                                                                        | `denylist_paloalto`                                                        |
-| **Sorgenti Blacklist incluse**         | **Tutti** i CSV in `lookups/blacklists/*.csv` (Feed esterni `get_ti` + `manual_denylist_f5_paloalto.csv` + `manual_denylist_f5.csv`) | **Solo** `manual_denylist_f5_paloalto.csv` ed `es_automatic_detection.csv` |
-| **Sorgenti Whitelist incluse**         | **Tutti** i CSV in `lookups/whitelists/*.csv` + `STATIC_PRIVATE_NETWORKS`                                                            | **Tutti** i CSV in `lookups/whitelists/*.csv` + `STATIC_PRIVATE_NETWORKS`  |
-| **Sincronizza collection `allowlist`** | Sì (`sync_allowlist=True`)                                                                                                           | No (`sync_allowlist=False`)                                                |
-| **Export SPL `*_managedlookup.csv`**   | Sì, ad ogni ciclo (`export_csv_lookup=True`)                                                                                         | No (`export_csv_lookup=False`)                                             |
-| **Sourcetype Audit**                   | `ti_manager:diff:f5`                                                                                                                 | `ti_manager:diff:paloalto`                                                 |
+> **Attenzione:** il profilo F5 legge *tutti* i CSV di `blacklists/`. Se sullo stesso nodo è attivo anche `merge_ti_paloalto`, il file `es_automatic_detection.csv` da esso scaricato viene incluso anche nella denylist F5 (e rimane, non più aggiornato, se l'input Palo Alto viene disabilitato).
 
 ---
 
-## 6. Motore di Sincronizzazione e Ottimizzazioni
+## 9. Motore di sincronizzazione e resilienza
 
-### Caching a Doppio Livello (`state_<target>.json`)
+### Rilevamento delle modifiche a due livelli
 
-Per minimizzare il carico CPU/I/O sul nodo di esecuzione e sulle API REST della Search Head, `ti_sync_core.py` adotta due livelli di controllo:
+Lo stato di ogni merge input è in `lookups/master/state_<target>_<input>.json`:
 
-1. **Tier-1 — Metadati Filesystem (`st_mtime_ns` + `st_size`):**
-   Prima di aprire qualsiasi CSV, verifica timestamp nanosecondo e dimensione dei file tracciati. Se coincidono con `files_meta` salvato in `state_<target>.json`, il ciclo termina in **< 0.1s** senza aprire alcun file.
-2. **Tier-2 — Hash SHA-256 dei CIDR Effettivi (`effective_bl_hash` / `effective_wl_hash`):**
-   Se un file CSV è cambiato, calcola i CIDR finali aggregati. Se l'impronta SHA-256 del risultato è identica alla precedente (es. un feed ha aggiunto un IP già coperto da una `/16` o neutralizzato dalla whitelist), aggiorna solo i metadati locali e **salta completamente** le chiamate al KV Store.
-3. **Self-Healing Periodico (ogni 6 ore):**
-   Ogni `21.600` secondi (`SELF_HEALING_INTERVAL_SECONDS`), il motore ignora la cache Tier-1/Tier-2 e forza un controllo completo contro il KV Store remoto per riallineare eventuali modifiche manuali o drift.
+| Chiave              | Uso                                                                  |
+| :------------------ | :------------------------------------------------------------------- |
+| `files_meta`        | `[mtime_ns, size]` di ogni CSV sorgente (Tier-1).                    |
+| `effective_bl_hash` | SHA-256 dei CIDR effettivi di blacklist (Tier-2).                    |
+| `effective_wl_hash` | SHA-256 dei CIDR effettivi di whitelist (Tier-2, profilo F5).        |
+| `last_reconcile_ts` | Ultima riconciliazione forzata.                                      |
 
-### Prestazioni e Resilienza
+1. **Tier-1 — metadati dei file:** se mtime e dimensione dei CSV coincidono con lo stato salvato, il ciclo termina senza aprire alcun file.
+2. **Tier-2 — hash dei CIDR effettivi:** se i file sono cambiati ma il risultato finale è identico (es. un IP aggiunto già coperto da una subnet), si aggiorna solo lo stato, senza chiamate al KV Store di output.
+3. **Self-healing ogni 6 ore** (`SELF_HEALING_INTERVAL_SECONDS`): entrambi i livelli vengono ignorati e le collection di output sono confrontate con lo stato desiderato, riallineando eventuali modifiche esterne.
 
-- **Fast-Path IPv4 C-level:** gli indirizzi IPv4 singoli vengono convertiti in interi a 32 bit tramite `socket.inet_pton` + `struct.unpack` (~20x più rapido rispetto a `ipaddress.ip_network`).
-- **HTTP Conditional Requests (`get_ti_helper.py`):** memorizza `ETag` e `Last-Modified` in file sidecar `.nome_input.meta.json` e invia `If-None-Match` / `If-Modified-Since` per sfruttare risposte `304 Not Modified`.
-- **Scritture Atomiche:** tutti i CSV e i file di stato vengono scritti tramite file temporanei (`tempfile.mkstemp`) + `fsync` + `os.replace`, prevenendo letture parziali anche in caso di esecuzioni concorrenti tra i modular input.
-- **Paginazione e Batching Controllati:** letture KV Store da `10.000` record/pagina con proiezione pura `fields=ip` (o `ip,target`), timeout disaccoppiati `(connect=10s, read=90s)` e backoff esponenziale sui `ReadTimeout`.
+Lo stato è salvato **solo dopo** che il KV Store è stato aggiornato: se un ciclo fallisce a metà, il successivo ricalcola il diff e completa il lavoro (le scritture sono upsert idempotenti con `_key = md5(ip)`). Per forzare una sincronizzazione completa è sufficiente cancellare il file di stato dell'input.
 
----
+### Rete e KV Store
 
-## 7. Build, Packaging e Manutenzione
+- **Paginazione deterministica:** letture da `10.000` record per pagina ordinate per `_key` (fino a 4 pagine in parallelo), con proiezione dei soli campi necessari.
+- **Scritture a blocchi:** inserimenti `batch_save` da 1.000 record e cancellazioni da 100 chiavi, fino a 4 richieste in parallelo.
+- **Timeout:** connessione 10 s, lettura 90 s (120 s per l'export SPL); download feed 30 s.
+- **Retry solo per errori transitori:** errori di connessione, timeout, HTTP `408`, `429` e `5xx`, fino a 5 tentativi con backoff (rispettando `Retry-After`). Gli errori `4xx` (credenziali errate, URL inesistente, richiesta non valida) falliscono subito.
 
-Il repository include lo script `project_manager.sh` per automatizzare ambiente virtuale Python (`3.9.20`), build UCC dell'add-on e build Yarn della Data App:
+### Feed esterni (`get_ti`)
 
-```bash
-# 1. Creazione virtualenv e installazione dipendenze di sviluppo
-./project_manager.sh venv-all
+- **Richieste condizionali:** `If-None-Match` / `If-Modified-Since` → `304 Not Modified` senza scaricare il feed.
+- **Parsing in streaming**, riga per riga, con fast-path C per gli IPv4.
+- **Protezione da feed anomali:** se un feed contiene righe ma nessun IP valido (pagina di errore servita con `200`, cambio di formato, regex errata), il CSV precedente viene **mantenuto** e viene emesso un warning. Un feed effettivamente vuoto svuota invece il CSV.
 
-# 2. Build e packaging del Technical Add-on (moviri_ti_manager_addon)
-./project_manager.sh ta-all
+### Robustezza dell'esecuzione
 
-# 3. Build e packaging della Data App Frontend (moviri_ti_manager_app)
-./project_manager.sh da-all
-
-# Pulizia directory temporanee
-./project_manager.sh clean-output
-./project_manager.sh clean-deliverables
-```
-
-I pacchetti `.tar.gz` / `.spl` pronti per il deploy vengono generati nella directory `deliverables/`.
-
-### Best Practice Operative
-
-- **Schedulazione sfalsata:** configurare intervalli sfalsati tra `merge_ti_f5` e `merge_ti_paloalto` (es. ogni 300s con offset di 30–60 secondi) per evitare picchi simultanei di richieste REST su `splunkd`.
-- **Rimozione di un feed `get_ti`:** eliminando un input `get_ti` dalla UI di configurazione dell'add-on, il custom handler `ti_manager_custom_handler_rh.py` rimuove automaticamente il file `<nome_input>.csv` da `lookups/blacklists/` o `lookups/whitelists/`, garantendo che i relativi IP vengano rimossi dai firewall al ciclo di merge successivo.
+- **Scritture atomiche** (file temporaneo + `fsync` + `os.replace`) per CSV e stato: un'interruzione non lascia mai file parziali.
+- **Isolamento delle stanze:** un errore (anche di configurazione) in un input non impedisce l'esecuzione degli altri.
 
 ---
 
-## 8. Audit, Monitoraggio e Troubleshooting
+## 10. Audit, monitoraggio e troubleshooting
 
-### Eventi di Audit generati
+### Eventi di audit
 
-Ogni aggiunta o rimozione effettiva sulle collection target `denylist_f5` e `denylist_paloalto` produce eventi strutturati nell'indice configurato sull'input (sourcetype `ti_manager:diff:f5` o `ti_manager:diff:paloalto`):
+Ogni aggiunta/rimozione effettiva su `denylist_f5` e `denylist_paloalto` produce un evento nell'indice dell'input:
 
 ```text
 2026-11-18T14:30:05.120411+00:00 action="added", ip="203.0.113.45/32", list_name="denylist_f5"
 2026-11-18T14:35:05.881204+00:00 action="removed", ip="198.51.100.10/32", list_name="denylist_paloalto"
 ```
 
-### Query SPL utili per il monitoraggio
+Per diff molto grandi il timestamp avanza di un secondo ogni 50.000 eventi. Le variazioni della collection `allowlist` non generano eventi.
 
-**1. Storico dei blocchi e degli sblocchi applicati ai firewall:**
+### Log dell'add-on
+
+Ogni messaggio ha un prefisso di livello e una categoria, usati anche dalla dashboard (non modificarli):
+
+- livelli: `[TI MANAGER DEBUG]`, `[TI MANAGER INFO]`, `[TI MANAGER WARNING]`, `[TI MANAGER ERROR]`;
+- categorie: `[FEED]`, `[FILE]`, `[CONFIG]`, `[AUTH]`, `[DOWNLOAD]`, `[NETWORK]`, `[DIFF]`, `[KVSTORE]`, `[SPL_EXPORT]`, `[AUDIT]`, `[SYNC]`.
+
+### Query SPL utili
+
+**1. Storico dei blocchi/sblocchi applicati ai firewall**
 
 ```spl
 index=* sourcetype IN ("ti_manager:diff:f5", "ti_manager:diff:paloalto")
@@ -407,28 +515,109 @@ index=* sourcetype IN ("ti_manager:diff:f5", "ti_manager:diff:paloalto")
 | sort - _time
 ```
 
-**2. Verifica dello stato dei cicli di sincronizzazione e tempi di esecuzione:**
+**2. Durata dei cicli di sincronizzazione**
 
 ```spl
-index=_internal "[TI MANAGER INFO]" "[SYNC]"
-| rex field=_raw "target=(?<target>\w+).*?(?:total_elapsed|elapsed)=(?<elapsed_sec>[\d\.]+)s"
+index=_internal "[TI MANAGER INFO]" "[SYNC] Cycle completed successfully"
+| rex field=_raw "target=(?<target>\w+).*?total_elapsed=(?<elapsed_sec>[\d\.]+)s"
 | timechart max(elapsed_sec) by target
 ```
 
-**3. Ricerca errori o retry verso il KV Store della Search Head:**
+**3. Errori e warning dell'add-on**
 
 ```spl
 index=_internal ("[TI MANAGER WARNING]" OR "[TI MANAGER ERROR]")
-| table _time log_level _raw
+| table _time source _raw
 | sort - _time
 ```
 
-**4. Verifica dello stato di un singolo IP nelle collection sorgente e target:**
+**4. Dove si trova un IP (sorgenti e output)**
 
 ```spl
-| inputlookup manual_denylist | search ip="203.0.113.45*" | eval source_collection="manual_denylist"
-| append [| inputlookup manual_allowlist | search ip="203.0.113.45*" | eval source_collection="manual_allowlist"]
-| append [| inputlookup denylist_f5 | search ip="203.0.113.45*" | eval source_collection="denylist_f5"]
-| append [| inputlookup denylist_paloalto | search ip="203.0.113.45*" | eval source_collection="denylist_paloalto"]
-| table source_collection ip target user reason timestamp expirydate
+| inputlookup manual_denylist | search ip="203.0.113.45*" | eval collection="manual_denylist"
+| append [| inputlookup manual_allowlist | search ip="203.0.113.45*" | eval collection="manual_allowlist"]
+| append [| inputlookup es_automatic_detection | search ip="203.0.113.45*" | eval collection="es_automatic_detection"]
+| append [| inputlookup denylist_f5 | search ip="203.0.113.45*" | eval collection="denylist_f5"]
+| append [| inputlookup denylist_paloalto | search ip="203.0.113.45*" | eval collection="denylist_paloalto"]
+| table collection ip target user reason timestamp expirydate
 ```
+
+Per verificare se un IP appartiene a una subnet bloccata usare la ricerca IP/CIDR della dashboard *TI Manager - Monitor*, che effettua anche il match per subnet.
+
+### Troubleshooting
+
+| Sintomo / messaggio di log                                                         | Causa probabile e soluzione                                                                                                                                                     |
+| :--------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `[AUTH] Missing or invalid credentials`                                            | Account inesistente o incompleto: verificare *Configuration → Account* e il campo *Account to use* dell'input.                                                                 |
+| `[KVSTORE] Request failed permanently ... retryable=False status=401`              | Password errata o utente disabilitato/bloccato. Correggere l'account (non ci sono retry automatici).                                                                           |
+| `[KVSTORE] ... status=403` / `404`                                                 | Permessi insufficienti sull'app/collection, oppure Data App non installata sulla Search Head indicata.                                                                          |
+| `[KVSTORE] Retryable error ... ReadTimeout`                                        | Search Head sotto carico: il ciclo ritenta da solo. Se persistente, aumentare l'`interval` o sfalsare gli input.                                                                 |
+| `[FEED] No valid IPs extracted from non-empty feed`                                | Il feed ha cambiato formato, restituisce una pagina di errore o la regex non corrisponde. Il CSV precedente è mantenuto: correggere URL o regex.                                 |
+| `[FEED] Download failed permanently ... status=404`                                | URL del feed errato o non più disponibile.                                                                                                                                      |
+| `[CONFIG] Invalid regex pattern`                                                   | Regex non valida (input creati prima della validazione o modificati a mano in `inputs.conf`).                                                                                   |
+| `[DOWNLOAD] ... unknown_target_skipped=N`                                          | Voci di `manual_denylist` con `target` diverso da `Both (F5+PaloAlto)`/`F5` (es. inserite via SPL): correggere il campo.                                                        |
+| `[DOWNLOAD] ... unparseable_expiry_kept=N`                                         | `expirydate` in formato non riconosciuto: la voce viene mantenuta attiva. Usare ISO-8601 (`2026-01-01T00:00:00.000Z`) o epoch.                                                   |
+| IP rimosso dalla Manual Denylist ma ancora bloccato                                | È presente anche in un feed o in `es_automatic_detection` (query 4): aggiungerlo alla Manual Allowlist. Oppure il merge input non ha ancora eseguito il ciclo successivo.        |
+| Voce scaduta ancora visibile nella UI                                              | Comportamento atteso: non è più applicata ai firewall. Abilitare la saved search di purge per eliminarla dalla collection.                                                       |
+| Collection di output modificata a mano                                             | Viene riallineata alla riconciliazione successiva (max 6 h). Per forzarla subito, cancellare `lookups/master/state_<target>_<input>.json`.                                       |
+| Upload bulk rifiutato con `Found N invalid CIDR formats`                           | Almeno una riga non contiene un IPv4/CIDR valido (anche IPv6 non è supportato dalla UI): correggere il file indicato dal primo valore errato.                                     |
+
+---
+
+## 11. Sviluppo, build e packaging
+
+### Script `project_manager.sh`
+
+```bash
+./project_manager.sh help               # elenco comandi e configurazione corrente
+
+./project_manager.sh venv-all           # venv Python 3.9.20 (pyenv) + dipendenze di sviluppo
+./project_manager.sh ta-all             # build UCC (ucc-gen build) + packaging dell'add-on
+./project_manager.sh da-all             # yarn install/build + packaging della Data App
+
+./project_manager.sh clean-output       # pulizia output/
+./project_manager.sh clean-deliverables # pulizia deliverables/
+./project_manager.sh clean-venv         # rimozione del virtualenv
+```
+
+I pacchetti pronti per il deploy vengono generati in `deliverables/`. La versione dei pacchetti è definita in `project_manager.sh` (`TA_VERSION`, `DA_VERSION`) e iniettata in `configs.py` / `app.conf`.
+
+### Data App (Yarn workspaces)
+
+Requisiti: Node.js ≥ 22 e Yarn 1.x.
+
+```bash
+cd moviri_ti_manager_app
+yarn run setup          # installa le dipendenze e compila tutti i pacchetti
+yarn test               # unit test (Jest) di tutti i pacchetti
+yarn lint               # ESLint + Stylelint
+yarn run format         # Prettier
+
+# su un singolo pacchetto
+cd packages/manual-deny
+yarn test
+yarn tsc --noEmit -p .  # type-check
+```
+
+I componenti `manual-deny` e `manual-allow` condividono le funzioni pure in `src/ipListUtils.ts` (validazione CIDR, parsing del bulk upload, calcolo KPI, scadenze), coperte da test in `src/tests/`. **Le due copie del file devono restare identiche.**
+
+### Technical Add-on
+
+- La logica è nei moduli Python di `package/bin` (vedi §2); input e pagine di configurazione sono dichiarati in `globalConfig.json` e generati da UCC (`ta-build`). Non esiste ancora una suite di test Python automatica.
+- Convenzioni:
+  - ogni modular input usa `ti_common.run_stanzas` (logger per stanza, livello di log da conf, gestione errori per stanza);
+  - tutte le scritture su disco passano da `atomic_write_text` / `atomic_write_if_changed`;
+  - le chiamate HTTP usano la politica di retry di `ti_common` (`is_retryable`, `retry_after_seconds`, `describe_http_error`);
+  - i prefissi di log (`LOG_*_TAG`) e i formati dei messaggi `[SYNC] Cycle completed successfully` e `[FEED] Parsed feed` sono letti dalla dashboard: modificarli richiede di aggiornare anche `ti_manager_-_monitor.xml`.
+- Un nuovo firewall target si aggiunge creando un `TargetProfile` in un nuovo `merge_ti_<target>_helper.py` e il relativo servizio in `globalConfig.json`.
+
+---
+
+## 12. Limitazioni note
+
+- **IPv6 solo lato backend:** feed e motore di merge gestiscono IPv6, ma le interfacce manuali accettano solo IPv4/CIDR.
+- **Verifica TLS disabilitata** verso la porta di management della Search Head (`verify=False`), per compatibilità con certificati self-signed.
+- **Directory `lookups/` condivisa:** tutti gli input sullo stesso nodo condividono i CSV locali; più merge input dello stesso tipo puntati verso Search Head **diverse**, con collection manuali diverse, si sovrascriverebbero a vicenda i CSV manuali. Usare un nodo per Search Head.
+- **Audit su fallimenti parziali:** se un push verso il KV Store fallisce a metà, gli IP già scritti in quel ciclo non generano l'evento `added` (il ciclo successivo vede solo il lavoro residuo).
+- **Saved search di purge:** riscrive le collection manuali con `outputlookup` senza il campo `_key`, quindi le voci rimaste ricevono nuove chiavi.
+- **Lookup `denylist_f5_managedlookup.csv`:** viene rigenerato via SPL a ogni ciclo (anche senza variazioni) per aggiornare il campo `time`.
