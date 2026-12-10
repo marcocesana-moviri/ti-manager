@@ -1,3 +1,18 @@
+"""
+Motore di sincronizzazione condiviso dai modular input `merge_ti_f5` e `merge_ti_paloalto`.
+
+Pipeline di un ciclo (una stanza):
+  1. download delle collection sorgente (manual_denylist, manual_allowlist, es_automatic_detection)
+     in CSV locali sotto lookups/{blacklists,whitelists}, escludendo le voci scadute;
+  2. Tier-1: confronto di mtime/size dei CSV con lo stato salvato -> nessuna modifica, fine ciclo;
+  3. lettura dei CSV, fusione degli intervalli IP e sottrazione della whitelist (+ reti private);
+  4. Tier-2: confronto dell'hash dei CIDR risultanti con lo stato salvato -> identico, fine ciclo;
+  5. diff contro lo stato reale del KV Store remoto, push incrementale ed eventi di audit;
+  6. salvataggio atomico dello stato (solo a sync riuscito, così un errore viene ritentato).
+Ogni SELF_HEALING_INTERVAL_SECONDS i due livelli di cache vengono ignorati (riconciliazione forzata).
+
+Il comportamento specifico di ogni firewall è descritto in modo dichiarativo da `TargetProfile`.
+"""
 from __future__ import annotations
 
 import glob
@@ -20,7 +35,8 @@ import requests
 from requests.adapters import HTTPAdapter
 import urllib3
 
-# Disabilita i warning InsecureRequestWarning dovuti a verify=False verso la Search Head
+# Disabilita i warning InsecureRequestWarning dovuti a verify=False verso la Search Head.
+# NB: scelta consapevole (certificati self-signed su porta 8089); vale per l'intero processo.
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from solnlib import conf_manager, credentials, log
@@ -89,7 +105,18 @@ NetworkInput = Union[str, ipaddress.IPv4Network, ipaddress.IPv6Network]
 
 @dataclass(frozen=True)
 class TargetProfile:
-    """Definisce dichiarativamente il comportamento di sincronizzazione per un firewall target."""
+    """
+    Definisce dichiarativamente il comportamento di sincronizzazione per un firewall target.
+
+    - target_name: etichetta usata in log e nome del file di stato
+    - denylist_collection: collection KV Store di output (letta dal firewall)
+    - manual_collections_to_fetch: collection sorgente scaricate in CSV a inizio ciclo
+    - blacklist_patterns / whitelist_patterns: glob dei CSV (in lookups/blacklists|whitelists)
+      che concorrono rispettivamente a denylist e whitelist del target
+    - sync_allowlist: se True la whitelist effettiva viene pubblicata in `allowlist_collection`
+    - export_csv_lookup: se True, a fine ciclo la denylist viene esportata in
+      <collection>_managedlookup.csv tramite SPL (con campo time=now())
+    """
     target_name: str
     denylist_collection: str
     manual_collections_to_fetch: Tuple[str, ...]
@@ -107,8 +134,8 @@ class TargetProfile:
 
 @dataclass(frozen=True)
 class InputConfig:
-    """Parametri risolti per una stanza del modular input Splunk."""
-    raw_name: str
+    """Parametri risolti per una stanza del modular input Splunk (vedi inputs.conf.spec)."""
+    raw_name: str  # es. "merge_ti_f5://my_input", usato come `source` negli eventi
     normalized_name: str
     index: str
     sourcetype: str
@@ -126,13 +153,19 @@ class InputConfig:
             sourcetype=stanza.get("sourcetype") or "stash",
             account_name=(stanza.get("account") or "").strip(),
             search_head=(stanza.get("search_head") or "").strip(),
+            # int() può sollevare ValueError: gestito dal confine d'errore per-stanza di run_stanzas
             search_head_port=int(stanza.get("search_head_port") or 8089),
         )
 
 
 @dataclass(frozen=True)
 class LookupDirs:
-    """Percorsi delle directory locali di lavoro per feed CSV e file di stato."""
+    """
+    Directory di lavoro sotto <addon>/lookups:
+      blacklists/  CSV dei feed get_ti (list_type=blacklist) + manual_denylist_* + es_automatic_detection
+      whitelists/  CSV dei feed get_ti (list_type=whitelist) + manual_allowlist
+      master/      file di stato JSON dei merge input (state_<target>_<input>.json)
+    """
     base: str
     blacklists: str
     whitelists: str
@@ -153,6 +186,7 @@ class LookupDirs:
         return dirs
 
     def resolve_files(self, folder: str, patterns: Tuple[str, ...]) -> List[str]:
+        """File di `folder` che corrispondono ad almeno un glob; ordinati per stabilità dello stato."""
         matched: Set[str] = set()
         for pattern in patterns:
             matched.update(glob.glob(os.path.join(folder, pattern)))
@@ -166,6 +200,11 @@ class LookupDirs:
 def get_account_settings(
     session_key: str, account_name: str, logger: logging.Logger
 ) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Legge username (conf in chiaro) e password (storage/passwords cifrato da UCC) dell'account
+    configurato nella pagina Configuration dell'add-on. In caso di errore restituisce (None, None):
+    il chiamante interrompe la sola stanza corrente.
+    """
     realm = f"__REST_CREDENTIAL__#{ADDON_NAME}#configs/conf-{ACCOUNT_CONF_FILE_NAME}"
     try:
         cfm = conf_manager.ConfManager(session_key, ADDON_NAME, realm=realm)
@@ -174,6 +213,7 @@ def get_account_settings(
 
         cm = credentials.CredentialManager(session_key, ADDON_NAME, realm=realm)
         raw_secret = cm.get_password(account_name)
+        # UCC salva tutti i campi cifrati di uno stanza come un unico JSON
         password = json.loads(raw_secret).get("splunk_password") if raw_secret else None
 
         return username, password
@@ -185,6 +225,7 @@ def get_account_settings(
 
 
 def _chunked(iterable: Iterable[Any], chunk_size: int) -> Iterator[List[Any]]:
+    """Suddivide un iterabile in liste di al più `chunk_size` elementi (senza materializzarlo)."""
     iterator = iter(iterable)
     while True:
         batch = list(itertools.islice(iterator, chunk_size))
@@ -194,11 +235,12 @@ def _chunked(iterable: Iterable[Any], chunk_size: int) -> Iterator[List[Any]]:
 
 
 def _md5_key(value: str) -> str:
+    """_key deterministica dei record scritti dall'addon: rende batch_save un upsert idempotente."""
     return hashlib.md5(value.encode("utf-8")).hexdigest()
 
 
 class UnparseableExpiry(ValueError):
-    pass
+    """`expirydate` presente ma non interpretabile (né epoch né ISO 8601)."""
 
 
 def _parse_expiry_epoch(raw: Any) -> Optional[float]:
@@ -233,6 +275,7 @@ def _parse_expiry_epoch(raw: Any) -> Optional[float]:
 
 
 def _hash_cidr_set(cidrs: Set[str]) -> str:
+    """Impronta SHA-256 indipendente dall'ordine di un set CIDR (confronto Tier-2)."""
     hasher = hashlib.sha256()
     for cidr in sorted(cidrs):
         hasher.update(cidr.encode("utf-8"))
@@ -257,7 +300,14 @@ def _collect_files_metadata(dirs: LookupDirs, filepaths: List[str]) -> Dict[str,
     return metadata
 
 
+# Struttura del file di stato:
+#   last_reconcile_ts   epoch dell'ultima riconciliazione forzata (self-healing)
+#   files_meta          {path relativo: [mtime_ns, size]} dei CSV sorgente (Tier-1)
+#   effective_bl_hash   hash dei CIDR effettivi di blacklist (Tier-2)
+#   effective_wl_hash   hash dei CIDR effettivi di whitelist (Tier-2, usato se sync_allowlist)
+
 def _load_state(state_path: str) -> Dict[str, Any]:
+    """Stato precedente; file assente o corrotto = stato vuoto (=> riconciliazione completa)."""
     if not os.path.exists(state_path):
         return {}
     try:
@@ -306,6 +356,11 @@ def parse_network_to_range(candidate: NetworkInput) -> Optional[Tuple[int, int, 
 def _read_ranges_from_files(
     logger: logging.Logger, filepaths: List[str], list_label: str
 ) -> Tuple[List[IpRange], List[IpRange]]:
+    """
+    Legge la prima colonna di ogni CSV e la converte in intervalli interi [start, end] separati
+    per famiglia IP. Header (ip/ip_address/cidr), righe vuote e valori non validi vengono ignorati;
+    un file illeggibile produce un warning ma non interrompe il ciclo.
+    """
     ipv4_ranges: List[IpRange] = []
     ipv6_ranges: List[IpRange] = []
     start_time = time.perf_counter()
@@ -314,6 +369,7 @@ def _read_ranges_from_files(
         if not os.path.exists(filepath):
             continue
         try:
+            # utf-8-sig rimuove l'eventuale BOM dei CSV salvati da Excel
             with open(filepath, mode="r", encoding="utf-8-sig") as f:
                 for line in f:
                     candidate = line.split(",", 1)[0].strip()
@@ -342,6 +398,10 @@ def _read_ranges_from_files(
 
 
 def _merge_ranges(ranges: List[IpRange]) -> List[IpRange]:
+    """
+    Ordina e fonde intervalli sovrapposti o adiacenti (start <= last_end + 1) in O(n log n).
+    Nota: ordina la lista in input sul posto.
+    """
     if not ranges:
         return []
 
@@ -360,6 +420,14 @@ def _merge_ranges(ranges: List[IpRange]) -> List[IpRange]:
 
 
 def _subtract_ranges(bl_ranges: List[IpRange], wl_ranges: List[IpRange]) -> List[IpRange]:
+    """
+    Sottrae la whitelist dalla blacklist ("whitelist wins") con una scansione lineare a due
+    puntatori. Precondizione: entrambe le liste sono già ordinate e fuse (_merge_ranges).
+
+    Per ogni intervallo di blacklist si scorrono le whitelist che lo intersecano: il tratto che
+    precede ogni whitelist viene emesso, poi `current_start` salta oltre la whitelist. Il residuo
+    finale (se esiste) viene emesso a fine scansione.
+    """
     if not bl_ranges:
         return []
     if not wl_ranges:
@@ -372,6 +440,7 @@ def _subtract_ranges(bl_ranges: List[IpRange], wl_ranges: List[IpRange]) -> List
     for b_start, b_end in bl_ranges:
         current_start = b_start
 
+        # Le whitelist che terminano prima di questo intervallo non servono più (bl è ordinata)
         while wl_idx < wl_len and wl_ranges[wl_idx][1] < current_start:
             wl_idx += 1
 
@@ -393,6 +462,7 @@ def _subtract_ranges(bl_ranges: List[IpRange], wl_ranges: List[IpRange]) -> List
 
 
 def _ranges_to_cidr_set(v4_ranges: List[IpRange], v6_ranges: List[IpRange]) -> Set[str]:
+    """Converte ogni intervallo nel minimo insieme di blocchi CIDR che lo copre esattamente."""
     summarize = ipaddress.summarize_address_range
     ipv4 = ipaddress.IPv4Address
     ipv6 = ipaddress.IPv6Address
@@ -411,6 +481,7 @@ def compute_effective_networks(
     """Aggrega blacklist e whitelist, sottrae gli intervalli esclusi e ricostruisce i set CIDR."""
     wl_v4_raw, wl_v6_raw = _read_ranges_from_files(logger, wl_files, "whitelist")
 
+    # Le reti private/riservate sono sempre in whitelist: non devono mai finire sui firewall
     for static_net in STATIC_PRIVATE_NETWORKS:
         parsed = parse_network_to_range(static_net)
         if parsed is not None:
@@ -443,6 +514,7 @@ def compute_effective_networks(
 
 @dataclass(frozen=True)
 class CollectionDiff:
+    """Delta tra stato desiderato e stato remoto di una collection KV Store."""
     added_ips: Set[str]
     removed_ips: Set[str]
     removed_keys: List[str]  # _key reali da eliminare (anche record non scritti da questo addon)
@@ -455,6 +527,7 @@ class CollectionDiff:
 def diff_ip_lists(
     logger: logging.Logger, collection_name: str, desired_ips: Set[str], remote: RemoteKeyIndex
 ) -> CollectionDiff:
+    """Calcola cosa aggiungere (per IP) e cosa rimuovere (per _key reale) nella collection remota."""
     added_ips = desired_ips.difference(remote)
     removed_ips = {ip for ip in remote if ip not in desired_ips}
     removed_keys = [key for ip in removed_ips for key in remote[ip]]
@@ -471,7 +544,11 @@ def diff_ip_lists(
 # ==============================================================================
 
 class SplunkKVStoreClient:
-    """Gestisce tutte le chiamate REST verso Splunk KV Store e Search Jobs."""
+    """
+    Client REST verso KV Store e Search Jobs della Search Head (servicesNS/nobody/<app>).
+    Usa una Session con Basic auth dell'account configurato e un pool di connessioni dimensionato
+    sul numero di worker paralleli. Da usare come context manager per chiudere la sessione.
+    """
 
     def __init__(
         self,
@@ -518,6 +595,11 @@ class SplunkKVStoreClient:
         allow_404: bool = False,
         **kwargs: Any,
     ) -> requests.Response:
+        """
+        Esegue una richiesta con retry sui soli errori transitori (connessione, timeout,
+        408/429/5xx). `allow_404` restituisce la risposta 404 senza errore (es. DELETE su
+        collection già vuota). Dopo l'ultimo tentativo l'eccezione viene propagata.
+        """
         kwargs.setdefault("timeout", (CONNECT_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS))
         for attempt in range(1, REQUEST_RETRIES + 1):
             try:
@@ -539,6 +621,8 @@ class SplunkKVStoreClient:
                     )
                     raise
 
+                # ReadTimeout = Search Head sotto carico: backoff esponenziale (max 30s),
+                # altrimenti lineare. Un Retry-After del server ha sempre la precedenza.
                 if isinstance(exc, requests.exceptions.ReadTimeout):
                     default_backoff = min(RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)), 30)
                 else:
@@ -574,6 +658,7 @@ class SplunkKVStoreClient:
             )
             return resp.json() or []
 
+        # La prima pagina è letta da sola: per le collection piccole basta una richiesta
         first_page = fetch_page(0)
         if not first_page:
             return
@@ -581,6 +666,8 @@ class SplunkKVStoreClient:
         if len(first_page) < KVSTORE_READ_PAGE_SIZE:
             return
 
+        # Poi si leggono MAX_KVSTORE_WORKERS pagine in parallelo per round, restituite in ordine;
+        # la prima pagina incompleta segna la fine della collection.
         next_skip = KVSTORE_READ_PAGE_SIZE
         with ThreadPoolExecutor(max_workers=MAX_KVSTORE_WORKERS) as executor:
             while True:
@@ -603,6 +690,7 @@ class SplunkKVStoreClient:
                 next_skip += MAX_KVSTORE_WORKERS * KVSTORE_READ_PAGE_SIZE
 
     def _batch_insert_ips(self, collection_name: str, ips: Set[str]) -> None:
+        """Upsert via batch_save in chunk paralleli; _key = md5(ip) rende i retry idempotenti."""
         if not ips:
             return
 
@@ -657,6 +745,7 @@ class SplunkKVStoreClient:
                     expired += 1
                     continue
 
+                # Manual Denylist: smistamento per target ("Both" -> F5 e PaloAlto, "F5" -> solo F5)
                 if is_manual_denylist:
                     target = item.get("target") or MANUAL_TARGET_BOTH
                     filename = _MANUAL_DENY_TARGET_FILES.get(target)
@@ -667,6 +756,8 @@ class SplunkKVStoreClient:
                 else:
                     ips_by_file[default_file].append(ip)
 
+        # Tutti i file del bucket vengono scritti (anche vuoti), così una lista svuotata
+        # rimuove davvero le voci dal target al ciclo successivo.
         updated_files = sum(
             atomic_write_if_changed(os.path.join(save_dir, filename), render_ip_csv(ips))
             for filename, ips in ips_by_file.items()
@@ -707,6 +798,7 @@ class SplunkKVStoreClient:
         return index
 
     def _run_chunked(self, chunks: List[List[Any]], worker: Any) -> None:
+        """Esegue `worker` su ogni chunk (in parallelo se più di uno); propaga il primo errore."""
         if len(chunks) == 1:
             worker(chunks[0])
             return
@@ -742,6 +834,11 @@ class SplunkKVStoreClient:
         )
 
     def export_collection_to_csv(self, collection_name: str) -> None:
+        """
+        Esporta la collection nel lookup CSV <collection>_managedlookup.csv sulla Search Head
+        tramite una ricerca oneshot. Viene eseguita a ogni ciclo per aggiornare il campo time,
+        anche quando gli IP non cambiano. Gli errori SPL restituiti nel payload sono fatali.
+        """
         start_time = time.perf_counter()
         csv_name = f"{collection_name}_managedlookup.csv"
         spl_query = f"| inputlookup {collection_name} | eval time=now() | table ip time | outputlookup {csv_name}"
@@ -767,7 +864,7 @@ class SplunkKVStoreClient:
                     )
                     raise RuntimeError(f"SPL export failed for {csv_name}: {err_text}")
         except ValueError:
-            pass
+            pass  # corpo non JSON: la richiesta HTTP è comunque andata a buon fine
 
         elapsed = time.perf_counter() - start_time
         self.logger.info(
@@ -782,6 +879,12 @@ class SplunkKVStoreClient:
 def _generate_audit_events(
     ips: Iterable[str], action: str, list_name: str
 ) -> Generator[str, None, None]:
+    """
+    Genera le righe di audit in formato `<ISO timestamp> action="...", ip="...", list_name="..."`.
+    Il timestamp avanza di 1s ogni EVENTS_PER_SECOND_BUCKET eventi, così un diff molto grande
+    non concentra tutti gli eventi nello stesso secondo (gli ultimi risultano nel futuro di
+    len(ips) / EVENTS_PER_SECOND_BUCKET secondi).
+    """
     base_time = datetime.now(timezone.utc)
     cached_bucket = -1
     cached_timestamp = ""
@@ -802,6 +905,7 @@ def _write_events(
     event_writer: smi.EventWriter,
     logger: logging.Logger,
 ) -> int:
+    """Scrive gli eventi su stdout via EventWriter; restituisce il numero di eventi scritti."""
     written = 0
     failed = 0
     for event_data in logs:
@@ -834,6 +938,7 @@ def _emit_audit_events(
     event_writer: smi.EventWriter,
     diff: CollectionDiff,
 ) -> None:
+    """Un evento per ogni IP aggiunto/rimosso dalla denylist del target (solo dopo il push riuscito)."""
     written_count = 0
     for action, ips in (("added", diff.added_ips), ("removed", diff.removed_ips)):
         if ips:
@@ -865,7 +970,11 @@ def _sync_kvstore_if_needed(
     now_ts: float,
     force_reconcile: bool,
 ) -> None:
-    """Esegue la sincronizzazione differenziale verso il KV Store solo in presenza di variazioni."""
+    """
+    Esegue la sincronizzazione differenziale verso il KV Store solo in presenza di variazioni
+    (vedi docstring del modulo). Qualsiasi eccezione lascia invariato lo stato salvato, quindi
+    il ciclo successivo ripete il confronto e completa il lavoro rimasto.
+    """
     last_reconcile_ts = float(prev_state.get("last_reconcile_ts", 0.0))
 
     # 1. Scarica autonomamente le collection manuali/ES richieste dal profilo target
@@ -947,6 +1056,7 @@ def _synchronize_target(
     password: str,
     event_writer: smi.EventWriter,
 ) -> None:
+    """Un ciclo completo per una stanza: carica lo stato, decide il self-healing, sincronizza."""
     cycle_start = time.perf_counter()
     now_ts = time.time()
     dirs = LookupDirs.initialize()
@@ -1000,6 +1110,7 @@ def _run_merge_input(
     session_key: str,
     event_writer: smi.EventWriter,
 ) -> None:
+    """Valida la configurazione minima e le credenziali della stanza, poi avvia il ciclo."""
     if not config.search_head or not config.account_name:
         logger.error(
             f"{LOG_ERROR_TAG} [CONFIG] Missing required settings input={config.normalized_name} "

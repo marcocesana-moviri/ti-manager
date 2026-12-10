@@ -1,3 +1,14 @@
+/**
+ * Manual Allowlist page of moviri_ti_manager_app.
+ *
+ * Reads and writes the `manual_allowlist` KV Store collection directly through splunkd
+ * (`/splunkd/__raw/servicesNS/nobody/<app>/storage/collections/data/...`), using the
+ * logged-in user's session. The add-on merge inputs (merge_ti_f5 / merge_ti_paloalto) pick up
+ * the changes on their next run and subtract these ranges from every denylist (whitelist wins).
+ *
+ * Record key convention: `_key` = CIDR with "/" replaced by "_" (see normalizeKey).
+ * Expired rows stay in the collection (shown struck-through) but are ignored by the backend.
+ */
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import Button from '@splunk/react-ui/Button';
 import Text from '@splunk/react-ui/Text';
@@ -38,6 +49,7 @@ interface FileListGroup {
     keys: string[];
 }
 
+// fetch() with Splunk's default init merged in (X-Splunk-Form-Key CSRF header, credentials: 'include')
 const splunkFetch = (url: string, options: RequestInit = {}) => {
     return fetch(url, {
         ...(defaultFetchInit as RequestInit),
@@ -49,6 +61,7 @@ const splunkFetch = (url: string, options: RequestInit = {}) => {
     });
 };
 
+// Delays propagation of fast-changing values (search box) to avoid re-filtering on each keystroke
 function useDebounce<T>(value: T, delay: number): T {
     const [debouncedValue, setDebouncedValue] = useState<T>(value);
     useEffect(() => {
@@ -96,6 +109,7 @@ const ManualAllow: React.FC = () => {
     const modalReturnFocusRef = useRef<any>(null);
     const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+    // On mount: resolve the current Splunk user (default for `user`) and load the collection
     useEffect(() => {
         const fetchCurrentUser = async () => {
             try {
@@ -121,6 +135,7 @@ const ManualAllow: React.FC = () => {
         };
     }, []);
 
+    // A new search resets paging and selection, so hidden rows are never deleted by mistake
     useEffect(() => {
         setCurrentPage(1);
         setSelectedKeys([]);
@@ -132,6 +147,7 @@ const ManualAllow: React.FC = () => {
         successTimerRef.current = setTimeout(() => setSuccessMsg(null), 5000);
     };
 
+    // Loads the whole collection page by page; a newer call aborts any in-flight one
     const fetchIps = async () => {
         setIsLoading(true);
         setError(null);
@@ -176,8 +192,10 @@ const ManualAllow: React.FC = () => {
         }
     };
 
+    // --- Derived data (memoized on the raw rows) ---
     const kpis = useMemo(() => computeKpis(ips, Date.now()), [ips]);
 
+    // Rows created by Bulk Upload, grouped by file name for "Remove Entire List"
     const fileLists = useMemo(() => {
         const groups: Record<string, FileListGroup> = {};
         ips.forEach((row) => {
@@ -212,6 +230,7 @@ const ManualAllow: React.FC = () => {
         );
     }, [ips, debouncedSearchQuery]);
 
+    // IPs sort numerically, expiry dates chronologically ("Never" last), other columns as text
     const sortedIps = useMemo(() => {
         const { key, dir } = sortState;
         if (dir === 'none' || key === 'none') return filteredIps;
@@ -263,6 +282,7 @@ const ManualAllow: React.FC = () => {
         );
     };
 
+    // Header click cycles asc -> desc -> unsorted
     const handleSort = (e: any, { sortKey: newSortKey }: any) => {
         setSortState((prev) => {
             if (prev.key === newSortKey) {
@@ -276,6 +296,7 @@ const ManualAllow: React.FC = () => {
         });
     };
 
+    // --- Add form validation ---
     const existingIpsSet = useMemo(() => new Set(ips.map((row) => row.ip)), [ips]);
     const ipsToAdd = useMemo(() => parseAndNormalizeIps(newIp), [newIp]);
 
@@ -291,6 +312,7 @@ const ManualAllow: React.FC = () => {
         isInputEmpty || !isFormatValid || isDuplicate || isTooMany || !isDurationValid || isLoading;
     const isBulkBtnDisabled = isLoading || !isDurationValid;
 
+    // Single row: plain POST; several rows: one batch_save call
     const handleAddIp = async (e?: React.FormEvent) => {
         if (e) e.preventDefault();
         if (isAddBtnDisabled) return;
@@ -339,6 +361,7 @@ const ManualAllow: React.FC = () => {
         }
     };
 
+    // Deletes by `_key` in chunks of 100 ($in query); returns true if any chunk failed
     const performBatchDelete = async (keysToRemove: string[]) => {
         let hasErrors = false;
         const CHUNK_SIZE = 100;
@@ -431,6 +454,12 @@ const ManualAllow: React.FC = () => {
         reader.readAsText(file);
     };
 
+    /**
+     * Bulk upload: one `IP[,User[,Reason]]` per line (header, comments and BOM are skipped).
+     * Validation is all-or-nothing: a single invalid CIDR blocks the whole upload. IPs already
+     * present (or repeated in the file) are skipped; the rest is saved in batch_save chunks of
+     * 1000 and tagged with the file name in `source`.
+     */
     const processBulkIps = async (text: string, fileName: string) => {
         setError(null);
         setIsLoading(true);
@@ -535,6 +564,7 @@ const ManualAllow: React.FC = () => {
         color: 'var(--text-color, inherit)',
     };
 
+    // Evaluated per render for the row-level expired / expiring-soon styling
     const nowMs = Date.now();
     return (
         <StyledContainer>

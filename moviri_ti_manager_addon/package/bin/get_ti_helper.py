@@ -1,3 +1,13 @@
+"""
+Modular input `get_ti`: scarica un feed di Threat Intelligence via HTTP(S) e lo salva come
+lookup CSV locale (lookups/blacklists/<input>.csv o lookups/whitelists/<input>.csv), che i merge
+input consumeranno al ciclo successivo.
+
+- Download in streaming con richieste condizionali (ETag / Last-Modified -> HTTP 304)
+- Estrazione IP tramite la regex configurata sull'input, normalizzazione in CIDR canonico
+- Scrittura atomica e solo se il contenuto è cambiato (mtime preservato per il Tier-1)
+- Se un feed non vuoto non produce IP validi, il CSV precedente viene mantenuto
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -37,6 +47,7 @@ from ti_common import (
 _INET_PTON = socket.inet_pton
 _AF_INET = socket.AF_INET
 
+# Esiti di _download_and_parse_feed
 STATUS_UPDATED = "updated"
 STATUS_NOT_MODIFIED = "not_modified"
 STATUS_FAILED = "failed"
@@ -66,12 +77,14 @@ class FeedInputConfig:
 
 @dataclass(frozen=True)
 class FeedResult:
+    """Esito del download; `response` serve solo a salvare ETag/Last-Modified."""
     status: str
     ips: Optional[List[str]] = None
     response: Optional[requests.Response] = None
 
 
 def _get_target_paths(list_folder: str, input_name: str) -> Tuple[str, str]:
+    """(CSV del feed, sidecar con i metadati cache HTTP) nella cartella blacklists/whitelists."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     target_dir = os.path.abspath(os.path.join(script_dir, "..", "lookups", list_folder))
     os.makedirs(target_dir, exist_ok=True)
@@ -93,6 +106,7 @@ def _load_http_cache_meta(meta_path: str, csv_path: str) -> Dict[str, str]:
 
 
 def _save_http_cache_meta(meta_path: str, response: requests.Response) -> None:
+    """Salva ETag/Last-Modified; se il server non li fornisce rimuove il sidecar obsoleto."""
     etag = response.headers.get("ETag")
     last_modified = response.headers.get("Last-Modified")
     if not etag and not last_modified:
@@ -146,6 +160,7 @@ def _parse_feed_lines(
     attempt: int,
     start_time: float,
 ) -> FeedResult:
+    """Applica la regex a ogni riga non vuota e non commentata; restituisce gli IP ordinati e unici."""
     valid_ips: Set[str] = set()
     total_lines = 0
     regex_fails = 0
@@ -248,6 +263,7 @@ def _download_and_parse_feed(
 
 
 def _process_ti_feed(logger: logging.Logger, config: FeedInputConfig) -> None:
+    """Scarica il feed e aggiorna CSV e metadati cache; la regex viene compilata qui (re.error)."""
     csv_path, meta_path = _get_target_paths(config.list_type, config.normalized_name)
     result = _download_and_parse_feed(
         logger=logger,
@@ -269,6 +285,7 @@ def _process_ti_feed(logger: logging.Logger, config: FeedInputConfig) -> None:
             f"file={csv_path} records={len(result.ips)}"
         )
 
+    # I metadati cache si salvano solo dopo il CSV: se la scrittura fallisce si riscarica tutto
     if result.response is not None:
         _save_http_cache_meta(meta_path, result.response)
 
@@ -291,6 +308,10 @@ def _run_feed_input(logger: logging.Logger, config: FeedInputConfig, session_key
 
 
 def validate_input(definition: smi.ValidationDefinition) -> None:
+    """
+    Validazione esterna (scheme.use_external_validation): un ValueError rifiuta la configurazione.
+    Blocca regex non compilabili e nomi che sovrascriverebbero i CSV delle collection manuali/ES.
+    """
     input_name = normalize_input_name(str(definition.metadata.get("name") or ""))
     if input_name.lower() in RESERVED_FEED_NAMES:
         raise ValueError(

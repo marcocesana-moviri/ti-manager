@@ -1,3 +1,7 @@
+"""
+Modular input `merge_ti_paloalto`: sincronizza la denylist Palo Alto sul KV Store della Search Head.
+Tutta la logica è in ti_sync_core; qui si definisce solo il profilo del target.
+"""
 from __future__ import annotations
 
 from splunklib import modularinput as smi
@@ -31,6 +35,7 @@ PALOALTO_TARGET_PROFILE = TargetProfile(
 
 
 def validate_input(definition: smi.ValidationDefinition) -> None:
+    # Campi già validati dal REST handler UCC (globalConfig.json); nessun controllo aggiuntivo
     return
 
 

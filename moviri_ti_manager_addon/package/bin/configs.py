@@ -1,3 +1,7 @@
+"""
+Costanti globali del Technical Add-on moviri_ti_manager_addon.
+ADDON_VERSION viene riscritto da project_manager.sh in fase di build.
+"""
 import ipaddress
 
 ### GLOBAL ADDON CONFIGS ###
@@ -9,6 +13,7 @@ ACCOUNT_CONF_FILE_NAME = f"{CONF_FILE_BASE_NAME}_account"
 USER_AGENT = f"{ADDON_NAME}/{ADDON_VERSION} (Splunk Modular Input)"
 
 ### GLOBAL APP & KV STORE COLLECTIONS ###
+# Collection definite nella Data App (collections.conf di moviri_ti_manager_app)
 DEFAULT_APP_NAME = "moviri_ti_manager_app"
 COLLECTION_DENYLIST_F5 = "denylist_f5"
 COLLECTION_DENYLIST_PALOALTO = "denylist_paloalto"
@@ -33,16 +38,21 @@ RESERVED_FEED_NAMES = frozenset({
 })
 
 ### PARSING & AUDIT SETTINGS ###
+# Valori di prima colonna trattati come header nei CSV locali (non come IP)
 CSV_HEADERS = frozenset({"ip", "ip_address", "cidr"})
+# Eventi di audit con lo stesso timestamp prima di avanzare di un secondo
 EVENTS_PER_SECOND_BUCKET = 50000
 
 ### LOGGER CONFIGS ###
+# Prefissi dei messaggi di log: usati da dashboard e ricerche su _internal, non modificarli
 LOG_DEBUG_TAG = "[TI MANAGER DEBUG]"
 LOG_INFO_TAG = "[TI MANAGER INFO]"
 LOG_ERROR_TAG = "[TI MANAGER ERROR]"
 LOG_WARNING_TAG = "[TI MANAGER WARNING]"
 
 ### REQUEST CONFIGS ###
+# REQUEST_TIMEOUT: download feed get_ti; CONNECT/READ_TIMEOUT: chiamate REST alla Search Head.
+# I retry si applicano solo a errori transitori (vedi ti_common.is_retryable).
 REQUEST_TIMEOUT = 30
 REQUEST_RETRIES = 5
 RETRY_BACKOFF_SECONDS = 2
@@ -51,6 +61,7 @@ READ_TIMEOUT_SECONDS = max(REQUEST_TIMEOUT * 3, 90)
 SPL_EXPORT_READ_TIMEOUT_SECONDS = max(REQUEST_TIMEOUT * 4, 120)
 
 ### KV STORE & SYNC SETTINGS ###
+# KVSTORE_LIMIT rispecchia max_rows_per_query di default di limits.conf [kvstore]
 KVSTORE_LIMIT = 50000
 KVSTORE_READ_PAGE_SIZE = min(KVSTORE_LIMIT, 10000)
 KVSTORE_ADDITION_CHUNK_SIZE = 1000
@@ -59,6 +70,7 @@ MAX_KVSTORE_WORKERS = 4
 SELF_HEALING_INTERVAL_SECONDS = 21600  # 6 ore: riconciliazione forzata contro il KV Store
 
 ### WHITELIST PRIVATE IPs ###
+# Reti sempre aggiunte alla whitelist effettiva: non possono mai essere bloccate sui firewall
 STATIC_PRIVATE_NETWORKS = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
