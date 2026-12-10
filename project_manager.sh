@@ -21,6 +21,7 @@ TA_VERSION="2.0.0"
 TA_ROOT="${PROJECT_ROOT}/${TA_NAME}"
 TA_PACKAGE_DIR="${TA_ROOT}/package"
 TA_PACKAGE_BIN_DIR="${TA_PACKAGE_DIR}/bin"
+TA_TESTS_DIR="${TA_ROOT}/tests"
 
 # TA Version Injection Mapping
 TA_CONFIGS_FILE="${TA_PACKAGE_BIN_DIR}/configs.py"
@@ -239,7 +240,22 @@ da_package() {
 # FULL PIPELINE
 ########################################
 
+ta_test() {
+    print_info "Running TA unit tests..."
+
+    ensure_venv
+    source "${VENV_DIR}/bin/activate"
+
+    # set -e aborts the build if any test fails
+    python -m pytest "${TA_TESTS_DIR}" -q
+
+    deactivate
+
+    print_info "TA unit tests passed."
+}
+
 ta_all() {
+    ta_test
     ta_build
     ta_package
 }
@@ -297,9 +313,10 @@ Commands:
   venv-install-dev          Install development dependencies into venv
   venv-all                  Setup dev virtual environment (clean + create + install-dev)
 
+  ta-test                   Run TA unit tests (pytest)
   ta-build                  Build TA addon
   ta-package                Package TA addon
-  ta-all                    Run quality tests + build + package TA addon
+  ta-all                    Run unit tests + build + package TA addon
 
   da-build                  Run yarn && yarn build in moviri_ti_manager_app
   da-package                Create tar.gz of the DA stage folder in deliverables/
@@ -347,6 +364,10 @@ main() {
 
         ta-package)
             ta_package
+            ;;
+
+        ta-test)
+            ta_test
             ;;
 
         ta-all)

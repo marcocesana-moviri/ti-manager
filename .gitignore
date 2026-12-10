@@ -4,3 +4,8 @@
 # Build Outputs & Deliverables
 output/
 deliverables/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
